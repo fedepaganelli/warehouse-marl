@@ -1,17 +1,19 @@
+
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "warehouse-marl"
-version = "0.1.0"
+version = "0.2.0"
 description = "Cooperative Multi-Agent Reinforcement Learning in a warehouse environment"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "numpy",
     "matplotlib",
-    "gymnasium",
     "pyyaml",
+    "torch>=2.15",
+    "torchrl>=0.15,<0.16",
 ]
 
 [tool.setuptools.packages.find]

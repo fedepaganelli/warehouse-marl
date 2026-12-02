@@ -57,6 +57,12 @@ class WarehouseEnv(gym.Env):
                 shape=(1,),
                 dtype=np.float32,
             ),
+            "steps_remaining": spaces.Box(
+                low=0,
+                high=self.config.max_steps,
+                shape=(1,),
+                dtype=np.int32,
+            ),
         })
 
         self.robot_start = self.config.robot_start
@@ -139,6 +145,10 @@ class WarehouseEnv(gym.Env):
             "carrying": np.array(
                 [float(self.carrying)],
                 dtype=np.float32,
+            ),
+            "steps_remaining": np.array(
+               [self.config.max_steps - self.steps],
+               dtype=np.int32,
             ),
         }
 
