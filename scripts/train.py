@@ -153,20 +153,29 @@ def _get_next_subtd(step_out: TensorDict) -> TensorDict:
     return next_td if isinstance(next_td, TensorDict) else step_out
 
 
+
 def collect_rollout(
     env: WarehouseEnv,
     actor: SharedActor,
     current_td: TensorDict,
     rollout_steps: int,
-) -> tuple[TensorDict, TensorDict, list[dict[str, float]]]:
+    episode_return: float,
+    episode_length: int,
+) -> tuple[
+    TensorDict,
+    TensorDict,
+    list[dict[str, float]],
+    float,
+    int,
+]:
     """
-    Collect `rollout_steps` transitions starting from `current_td`.
+    Collect transitions while preserving episode statistics across rollouts.
+
+    episode_return and episode_length are persistent training state:
+    they are reset only when an episode actually terminates or truncates.
     """
     step_records: list[TensorDict] = []
     completed_episodes: list[dict[str, float]] = []
-
-    ep_return = 0.0
-    ep_length = 0
 
     for _ in range(rollout_steps):
         with torch.no_grad():
@@ -200,9 +209,8 @@ def collect_rollout(
         )
         step_records.append(record)
 
-        step_team_reward = float(extract_team_reward(reward_t).item())
-        ep_return += step_team_reward
-        ep_length += 1
+        episode_return += float(extract_team_reward(reward_t).item())
+        episode_length += 1
 
         is_done = bool(done_t.any().item())
         is_terminated = bool(terminated_t.any().item())
@@ -210,21 +218,24 @@ def collect_rollout(
         if is_done:
             completed_episodes.append(
                 {
-                    "return": ep_return,
-                    "length": float(ep_length),
+                    "return": episode_return,
+                    "length": float(episode_length),
                     "completed": 1.0 if is_terminated else 0.0,
                 }
             )
-            ep_return = 0.0
-            ep_length = 0
+
+            episode_return = 0.0
+            episode_length = 0
             current_td = env.reset()
+
         else:
-            # Build the next state TensorDict with observation and global_state at t+1.
             next_state_dict: dict[str, torch.Tensor] = {}
+
             for key in ("observation", "global_state"):
                 val = next_td.get(key, default=None)
                 if val is None:
                     val = current_td.get(key)
+
                 next_state_dict[key] = val.detach().clone()
 
             current_td = TensorDict(
@@ -234,7 +245,15 @@ def collect_rollout(
             )
 
     rollout = torch.stack(step_records, dim=0)
-    return rollout, current_td, completed_episodes
+
+    return (
+        rollout,
+        current_td,
+        completed_episodes,
+        episode_return,
+        episode_length,
+    )
+
 
 
 def main() -> None:
@@ -292,6 +311,9 @@ def main() -> None:
     start_update = 1
     recent_episodes: list[dict[str, float]] = []
 
+    episode_return = 0.0
+    episode_length = 0
+
     if args.resume_from:
         ckpt = load_checkpoint(
             path=args.resume_from,
@@ -301,10 +323,18 @@ def main() -> None:
             map_location=device,
         )
 
+        if ckpt.get("checkpoint_version") != 3:
+            raise ValueError(
+                "Unsupported checkpoint version. "
+                "Exact training continuation requires checkpoint version 3."
+            )
+
         required_fields = (
             "environment_state",
             "current_tensordict",
             "rng_state",
+            "episode_return",
+            "episode_length",
         )
 
         missing = [
@@ -329,11 +359,14 @@ def main() -> None:
 
         recent_episodes = ckpt.get("recent_episodes", [])
 
-        restore_rng_state(
-            ckpt["rng_state"],
-            env=env,
-        )
+        episode_return = float(ckpt["episode_return"])
+        episode_length = int(ckpt["episode_length"])
 
+        if episode_length < 0:
+            raise ValueError("Invalid episode_length in checkpoint.")
+
+        restore_rng_state(ckpt["rng_state"])
+        
         start_update = int(ckpt["update"]) + 1
 
         print(
@@ -346,12 +379,21 @@ def main() -> None:
 
 
     for update in range(start_update, args.total_updates + 1):
-        rollout, current_td, finished = collect_rollout(
+        (
+            rollout,
+            current_td,
+            finished,
+            episode_return,
+            episode_length,
+        ) = collect_rollout(
             env=env,
             actor=actor,
             current_td=current_td,
             rollout_steps=args.rollout_steps,
+            episode_return=episode_return,
+            episode_length=episode_length,
         )
+
         recent_episodes.extend(finished)
 
         rollout = mappo.compute_advantages(rollout)
@@ -369,6 +411,8 @@ def main() -> None:
                 env=env,
                 current_td=current_td,
                 recent_episodes=recent_episodes,
+                episode_return=episode_return,
+                episode_length=episode_length,
             )
 
         if update % args.log_interval == 0 or update == start_update:
