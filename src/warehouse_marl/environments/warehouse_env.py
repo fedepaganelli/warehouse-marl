@@ -1,3 +1,5 @@
+from collections import deque
+
 import torch
 
 from tensordict import TensorDict
@@ -61,6 +63,8 @@ class WarehouseEnv(EnvBase):
         num_agents: int = 4,
         max_steps: int = 200,
         reservation_timeout: int = 25,
+        progress_reward_scale: float = 0.0,
+        progress_shaping_gamma: float = 0.99,
         device: str | torch.device = "cpu",
     ):
 
@@ -94,11 +98,19 @@ class WarehouseEnv(EnvBase):
             raise ValueError(
                 "reservation_timeout must be greater than zero."
             )
+
+        if progress_reward_scale < 0.0:
+            raise ValueError("progress_reward_scale must be non-negative.")
+
+        if not 0.0 <= progress_shaping_gamma <= 1.0:
+            raise ValueError("progress_shaping_gamma must be in [0, 1].")
         
         self.grid_size = grid_size
         self.num_agents = num_agents
         self.max_steps = max_steps
         self.reservation_timeout = reservation_timeout
+        self.progress_reward_scale = float(progress_reward_scale)
+        self.progress_shaping_gamma = float(progress_shaping_gamma)
 
         device = torch.device(device)
 
@@ -149,6 +161,8 @@ class WarehouseEnv(EnvBase):
             dtype=torch.int64,
             device=device,
         )
+
+        self._path_distances = self._build_path_distances()
 
         # Dynamic resource state:
         # 0 = AVAILABLE, 1 = RESERVED, 2 = CARRIED, 3 = DELIVERED.
@@ -231,7 +245,8 @@ class WarehouseEnv(EnvBase):
         #   5: other robots
         # carrying one-hot (3)
         # remaining time (1)
-        self.local_obs_dim = 2 + 6 * 9 + 3 + 1
+        # next-goal relative position (2) and resource type (2)
+        self.local_obs_dim = 2 + 6 * 9 + 3 + 1 + 2 + 2
 
         # Centralized state for the Critic:
         # robot positions: num_agents * 2
@@ -388,6 +403,161 @@ class WarehouseEnv(EnvBase):
             ] = True
 
         return obstacle_map
+
+    def _build_path_distances(self) -> torch.Tensor:
+        """Precompute obstacle-aware shortest paths between free cells."""
+        size = self.grid_size
+        obstacles = self._obstacle_map.cpu().tolist()
+        distances = torch.full(
+            (size, size, size, size),
+            fill_value=size * size,
+            dtype=torch.float32,
+        )
+        moves = ((0, -1), (0, 1), (-1, 0), (1, 0))
+
+        for start_y in range(size):
+            for start_x in range(size):
+                if obstacles[start_y][start_x]:
+                    continue
+
+                distances[start_y, start_x, start_y, start_x] = 0.0
+                queue = deque([(start_x, start_y)])
+                while queue:
+                    x, y = queue.popleft()
+                    distance = distances[start_y, start_x, y, x].item()
+                    for dx, dy in moves:
+                        nx, ny = x + dx, y + dy
+                        if (
+                            0 <= nx < size
+                            and 0 <= ny < size
+                            and not obstacles[ny][nx]
+                            and distances[start_y, start_x, ny, nx]
+                            == size * size
+                        ):
+                            distances[start_y, start_x, ny, nx] = distance + 1.0
+                            queue.append((nx, ny))
+
+        return distances.to(device=self.device)
+
+    def _navigation_potential(self) -> torch.Tensor:
+        """Negative mean remaining path length to a resource and its delivery."""
+        active_resources = [
+            resource_id
+            for resource_id in range(self.num_resources)
+            if int(self._resource_status[resource_id].item())
+            in (self.AVAILABLE, self.RESERVED)
+        ]
+        station_x, station_y = self._delivery_station.tolist()
+        station_distance = []
+
+        for resource_id in active_resources:
+            resource_x, resource_y = self._resource_positions[resource_id].tolist()
+            station_distance.append(
+                self._path_distances[
+                    station_y, station_x, resource_y, resource_x
+                ]
+            )
+
+        remaining_distances = []
+        for agent_id in range(self.num_agents):
+            x, y = self._positions[agent_id].tolist()
+            carried_id = int(self._carrying[agent_id].item())
+
+            if carried_id >= 0:
+                remaining_distances.append(
+                    self._path_distances[station_y, station_x, y, x]
+                )
+                continue
+
+            if not active_resources:
+                remaining_distances.append(
+                    torch.zeros((), dtype=torch.float32, device=self.device)
+                )
+            else:
+                candidates = []
+                for index, resource_id in enumerate(active_resources):
+                    resource_x, resource_y = self._resource_positions[resource_id].tolist()
+                    approach_distance = self._path_distances[
+                        resource_y, resource_x, y, x
+                    ]
+                    candidates.append(approach_distance + station_distance[index])
+                remaining_distances.append(torch.stack(candidates).min())
+
+        # Mean keeps the shaping magnitude stable as the number of agents changes.
+        potential = -torch.stack(remaining_distances).mean()
+        return potential
+
+    def _get_agent_goal_features(self) -> torch.Tensor:
+        """Give each decentralized actor a direction to its current task."""
+        features = torch.zeros(
+            (self.num_agents, 4), dtype=torch.float32, device=self.device
+        )
+        station_x, station_y = self._delivery_station.tolist()
+
+        for agent_id in range(self.num_agents):
+            x, y = self._positions[agent_id].tolist()
+            carrying_id = int(self._carrying[agent_id].item())
+
+            if carrying_id >= 0:
+                goal_x, goal_y = station_x, station_y
+            else:
+                goals = []
+                for resource_id in range(self.num_resources):
+                    status = int(self._resource_status[resource_id].item())
+                    if status not in (self.AVAILABLE, self.RESERVED):
+                        continue
+
+                    resource_x, resource_y = self._resource_positions[resource_id].tolist()
+                    goal_x, goal_y = resource_x, resource_y
+                    resource_type = int(self._resource_types[resource_id].item())
+
+                    if resource_type == self.HEAVY and status == self.RESERVED:
+                        owner_id = int(self._resource_owner[resource_id].item())
+                        supporter_id = int(self._resource_supporter[resource_id].item())
+                        if agent_id == supporter_id:
+                            adjacent = [
+                                (resource_x + dx, resource_y + dy)
+                                for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0))
+                                if (
+                                    0 <= resource_x + dx < self.grid_size
+                                    and 0 <= resource_y + dy < self.grid_size
+                                    and not bool(
+                                        self._obstacle_map[
+                                            resource_y + dy, resource_x + dx
+                                        ].item()
+                                    )
+                                )
+                            ]
+                            if adjacent:
+                                goal_x, goal_y = min(
+                                    adjacent,
+                                    key=lambda cell: self._path_distances[
+                                        cell[1], cell[0], y, x
+                                    ].item(),
+                                )
+                        elif agent_id == owner_id:
+                            goal_x, goal_y = resource_x, resource_y
+                        elif supporter_id != -1:
+                            # Leave an assigned heavy resource to its pair.
+                            continue
+
+                    approach = self._path_distances[goal_y, goal_x, y, x]
+                    delivery = self._path_distances[
+                        station_y, station_x, resource_y, resource_x
+                    ]
+                    goals.append(
+                        (approach.item() + delivery.item(), goal_x, goal_y, resource_type)
+                    )
+
+                if not goals:
+                    continue
+                _, goal_x, goal_y, resource_type = min(goals)
+                features[agent_id, 2 + resource_type] = 1.0
+
+            features[agent_id, 0] = (goal_x - x) / (self.grid_size - 1)
+            features[agent_id, 1] = (goal_y - y) / (self.grid_size - 1)
+
+        return features
 
     # ---------------------------------------------------------
     # RESERVATION HELPERS
@@ -581,12 +751,15 @@ class WarehouseEnv(EnvBase):
             device=self.device,
         )
 
+        goal_features = self._get_agent_goal_features()
+
         observation = torch.cat(
             [
                 normalized_positions,
                 local_maps.flatten(start_dim=1),
                 carrying_one_hot,
                 remaining_time,
+                goal_features,
             ],
             dim=-1,
         )
@@ -1103,6 +1276,8 @@ class WarehouseEnv(EnvBase):
             dtype=torch.int64,
         )
 
+        potential_before = self._navigation_potential()
+
         # All movements are resolved from the same timestep.
         self._resolve_movements(actions)
 
@@ -1112,10 +1287,15 @@ class WarehouseEnv(EnvBase):
         # Advance reservation ages and release expired reservations.
         self._update_reservations_timeout()
 
+        potential_after = self._navigation_potential()
+        progress_reward = self.progress_reward_scale * (
+            self.progress_shaping_gamma * potential_after - potential_before
+        )
+
         self._step_count += 1
 
         # Shared team reward.
-        team_reward = -0.01 + interaction_reward
+        team_reward = -0.01 + interaction_reward + float(progress_reward.item())
 
         mission_complete = bool(
             torch.all(

@@ -81,6 +81,15 @@ def parse_args() -> argparse.Namespace:
         default=exp_cfg.get("save_interval", 50),
     )
     parser.add_argument("--resume-from", type=str, default=None)
+    parser.add_argument(
+        "--warm-start-from",
+        type=str,
+        default=None,
+        help=(
+            "Initialize actor, critic, and optimizer states from a checkpoint, "
+            "then start a fresh environment (useful for older checkpoints)."
+        ),
+    )
 
     parser.add_argument("--grid-size", type=int, default=env_cfg.get("grid_size", 15))
     parser.add_argument("--num-agents", type=int, default=env_cfg.get("num_agents", 4))
@@ -89,6 +98,12 @@ def parse_args() -> argparse.Namespace:
         "--reservation-timeout",
         type=int,
         default=env_cfg.get("reservation_timeout", 25),
+    )
+    parser.add_argument(
+        "--progress-reward-scale",
+        type=float,
+        default=env_cfg.get("progress_reward_scale", 0.0),
+        help="Scale for obstacle-aware potential-based navigation shaping.",
     )
 
     parser.add_argument("--hidden-dim", type=int, default=net_cfg.get("hidden_dim", 128))
@@ -272,6 +287,8 @@ def main() -> None:
         num_agents=args.num_agents,
         max_steps=args.max_steps,
         reservation_timeout=args.reservation_timeout,
+        progress_reward_scale=args.progress_reward_scale,
+        progress_shaping_gamma=args.gamma,
         device=device,
     )
     set_global_seeds(args.seed, env)
@@ -313,6 +330,9 @@ def main() -> None:
 
     episode_return = 0.0
     episode_length = 0
+
+    if args.resume_from and args.warm_start_from:
+        raise ValueError("Use either --resume-from or --warm-start-from, not both.")
 
     if args.resume_from:
         ckpt = load_checkpoint(
@@ -372,6 +392,22 @@ def main() -> None:
         print(
             f"Resuming training from update {start_update} "
             f"(checkpoint update={ckpt['update']})."
+        )
+
+    elif args.warm_start_from:
+        ckpt = load_checkpoint(
+            path=args.warm_start_from,
+            actor=actor,
+            critic=critic,
+            mappo=mappo,
+            map_location=device,
+        )
+        start_update = int(ckpt["update"]) + 1
+        current_td = env.reset()
+
+        print(
+            f"Warm-starting from update {ckpt['update']}; "
+            f"starting a fresh environment at update {start_update}."
         )
 
     else:

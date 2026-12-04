@@ -56,7 +56,7 @@ def test_specs_and_dimensions():
     assert env.action_spec.n == 6
     assert tuple(env.action_spec.shape) == (4,)
 
-    expected_local_obs_dim = 2 + 6 * 9 + 3 + 1  # 60
+    expected_local_obs_dim = 2 + 6 * 9 + 3 + 1 + 2 + 2  # 64
     assert env.local_obs_dim == expected_local_obs_dim
     assert tuple(
         env.observation_spec["observation"].shape
