@@ -15,10 +15,11 @@ def extract_team_reward(reward: torch.Tensor) -> torch.Tensor:
     return reward.select(dim=-2, index=0).squeeze(-1).to(dtype=torch.float32)
 
 
+
 def compute_gae(
     team_rewards: torch.Tensor,
     values: torch.Tensor,
-    next_value: torch.Tensor,
+    next_values: torch.Tensor,
     dones: torch.Tensor,
     gamma: float = 0.99,
     gae_lambda: float = 0.95,
@@ -26,52 +27,78 @@ def compute_gae(
     truncated: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
-    Compute Generalized Advantage Estimation (GAE) and value targets over a 1D trajectory,
-    distinguishing natural termination from time-limit truncation.
+    Compute GAE using the actual next-state value for every transition.
 
     Args:
-        team_rewards: shape (T,), float32
-        values: shape (T,), float32 (critic estimates V_phi(s_t))
-        next_value: scalar tensor (), float32 (critic estimate V_phi(s_T))
-        dones: shape (T,), bool (terminated | truncated)
+        team_rewards: shape (T,)
+        values: shape (T,), V(s_t)
+        next_values: shape (T,), V(s_{t+1}) before any environment reset
+        dones: shape (T,), terminated | truncated
         gamma: discount factor
-        gae_lambda: GAE lambda parameter
-        terminated: optional shape (T,), bool (true terminal states)
-        truncated: optional shape (T,), bool (time-limit cutoffs)
+        gae_lambda: GAE lambda
+        terminated: shape (T,), true terminal states
+        truncated: shape (T,), time-limit truncations
 
     Returns:
-        advantages: shape (T,), float32
-        returns: shape (T,), float32 (advantages + values)
+        advantages: shape (T,)
+        returns: shape (T,)
     """
-    if team_rewards.ndim != 1:
-        raise ValueError(f"Expected 1D team_rewards of shape (T,), got {tuple(team_rewards.shape)}")
-
+    tensors = {
+        "values": values,
+        "next_values": next_values,
+        "dones": dones,
+    }
     horizon = team_rewards.shape[0]
+
+    if team_rewards.ndim != 1:
+        raise ValueError(
+            f"Expected team_rewards with shape (T,), got {tuple(team_rewards.shape)}"
+        )
+
+    for name, tensor in tensors.items():
+        if tensor.shape != team_rewards.shape:
+            raise ValueError(
+                f"Expected {name} with shape {tuple(team_rewards.shape)}, "
+                f"got {tuple(tensor.shape)}"
+            )
+
     device = team_rewards.device
-    advantages = torch.zeros(horizon, dtype=torch.float32, device=device)
+    rewards = team_rewards.to(dtype=torch.float32)
+    values = values.to(device=device, dtype=torch.float32)
+    next_values = next_values.to(device=device, dtype=torch.float32)
+    done_bool = dones.to(device=device, dtype=torch.bool)
 
-    done_bool = dones.to(dtype=torch.bool, device=device)
     if terminated is None:
-        term_bool = done_bool if truncated is None else (done_bool & ~truncated.to(dtype=torch.bool, device=device))
+        if truncated is None:
+            term_bool = done_bool
+        else:
+            truncated_bool = truncated.to(device=device, dtype=torch.bool)
+            term_bool = done_bool & ~truncated_bool
     else:
-        term_bool = terminated.to(dtype=torch.bool, device=device)
+        term_bool = terminated.to(device=device, dtype=torch.bool)
 
+    advantages = torch.zeros(horizon, dtype=torch.float32, device=device)
     last_gae = torch.zeros((), dtype=torch.float32, device=device)
-    next_v = next_value.to(dtype=torch.float32, device=device).reshape(())
 
     for t in reversed(range(horizon)):
-        # If episode ended naturally (terminated), future value after step t is 0.
-        # If truncated at max_steps, bootstrap from next_v, but do not propagate GAE across episode boundary.
         bootstrap_mask = (~term_bool[t]).to(dtype=torch.float32)
-        gae_cont_mask = (~done_bool[t]).to(dtype=torch.float32)
+        continuation_mask = (~done_bool[t]).to(dtype=torch.float32)
 
-        delta = team_rewards[t] + gamma * next_v * bootstrap_mask - values[t]
-        last_gae = delta + gamma * gae_lambda * gae_cont_mask * last_gae
+        delta = (
+            rewards[t]
+            + gamma * next_values[t] * bootstrap_mask
+            - values[t]
+        )
+
+        last_gae = (
+            delta
+            + gamma * gae_lambda * continuation_mask * last_gae
+        )
         advantages[t] = last_gae
-        next_v = values[t]
 
     returns = advantages + values
     return advantages, returns
+
 
 
 def compute_mappo_losses(

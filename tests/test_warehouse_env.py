@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 
+import pytest
 import torch
 from tensordict import TensorDict
 
@@ -20,28 +21,91 @@ def _next_td(step_out: TensorDict) -> TensorDict:
     return sub if isinstance(sub, TensorDict) else step_out
 
 
+def _step(env: WarehouseEnv, actions: list[int]) -> TensorDict:
+    """Execute one environment step and return the resulting TensorDict."""
+    action_tensor = torch.tensor(actions, dtype=torch.int64)
+
+    step_out = env.step(
+        TensorDict(
+            {"action": action_tensor},
+            batch_size=torch.Size([]),
+        )
+    )
+    return _next_td(step_out)
+
+
+def _place_robots(
+    env: WarehouseEnv,
+    positions: list[list[int]],
+) -> None:
+    env._positions = torch.tensor(
+        positions,
+        dtype=torch.int64,
+        device=env.device,
+    )
+
+
 def test_specs_and_dimensions():
-    env = WarehouseEnv(grid_size=15, num_agents=4, max_steps=200, reservation_timeout=25)
+    env = WarehouseEnv(
+        grid_size=15,
+        num_agents=4,
+        max_steps=200,
+        reservation_timeout=25,
+    )
 
     assert env.action_spec.n == 6
     assert tuple(env.action_spec.shape) == (4,)
 
-    expected_local_obs_dim = 2 + 6 * 9 + 3 + 1  # 62
+    expected_local_obs_dim = 2 + 6 * 9 + 3 + 1  # 60
     assert env.local_obs_dim == expected_local_obs_dim
-    assert tuple(env.observation_spec["observation"].shape) == (4, expected_local_obs_dim)
+    assert tuple(
+        env.observation_spec["observation"].shape
+    ) == (4, expected_local_obs_dim)
     assert env.observation_spec["observation"].dtype == torch.float32
 
-    assert tuple(env.observation_spec["global_state"].shape) == (env.global_state_dim,)
+    assert tuple(
+        env.observation_spec["global_state"].shape
+    ) == (env.global_state_dim,)
     assert env.observation_spec["global_state"].dtype == torch.float32
+
     assert env.observation_spec["resource_status"].n == 4
     assert env.observation_spec["collab_status"].n == 3
 
 
+def test_invalid_environment_configuration():
+    with pytest.raises(ValueError, match="grid_size must be 15"):
+        WarehouseEnv(grid_size=10)
+
+    with pytest.raises(ValueError, match="num_agents must be 4"):
+        WarehouseEnv(num_agents=3)
+
+    with pytest.raises(ValueError, match="max_steps must be greater"):
+        WarehouseEnv(max_steps=0)
+
+    with pytest.raises(TypeError, match="max_steps must be an integer"):
+        WarehouseEnv(max_steps=2.5)
+
+    with pytest.raises(ValueError, match="reservation_timeout must be greater"):
+        WarehouseEnv(reservation_timeout=0)
+
+    with pytest.raises(
+        TypeError,
+        match="reservation_timeout must be an integer",
+    ):
+        WarehouseEnv(reservation_timeout=2.5)
+
+
 def test_reset_and_step_tensordict_compatibility():
-    env = WarehouseEnv(grid_size=15, num_agents=4, max_steps=200, reservation_timeout=25)
+    env = WarehouseEnv(
+        grid_size=15,
+        num_agents=4,
+        max_steps=200,
+        reservation_timeout=25,
+    )
     env.set_seed(42)
 
     td = env.reset()
+
     assert isinstance(td, TensorDict)
     assert td.get("observation").shape == (4, env.local_obs_dim)
     assert td.get("global_state").shape == (env.global_state_dim,)
@@ -49,9 +113,7 @@ def test_reset_and_step_tensordict_compatibility():
     assert not bool(td.get("terminated").any().item())
     assert not bool(td.get("truncated").any().item())
 
-    actions = torch.zeros((4,), dtype=torch.int64)
-    step_out = env.step(TensorDict({"action": actions}, batch_size=torch.Size([])))
-    next_td = _next_td(step_out)
+    next_td = _step(env, [WarehouseEnv.NOOP] * 4)
 
     assert next_td.get("reward").shape == (4, 1)
     assert next_td.get("reward").dtype == torch.float32
@@ -61,110 +123,482 @@ def test_reset_and_step_tensordict_compatibility():
 
 
 def test_standard_resource_single_step_pickup_and_delivery():
-    env = WarehouseEnv(grid_size=15, num_agents=4, max_steps=200, reservation_timeout=25)
+    env = WarehouseEnv()
     env.reset()
 
-    # Standard resource 0 is at [1, 1]; delivery station is at [7, 7].
-    env._positions = torch.tensor(
-        [[1, 1], [5, 5], [6, 5], [8, 5]],
-        dtype=torch.int64,
+    # Standard resource 0 is at [1, 1].
+    _place_robots(
+        env,
+        [
+            [1, 1],
+            [5, 5],
+            [6, 5],
+            [8, 5],
+        ],
     )
 
-    pickup_actions = torch.tensor(
-        [WarehouseEnv.INTERACT, WarehouseEnv.NOOP, WarehouseEnv.NOOP, WarehouseEnv.NOOP],
-        dtype=torch.int64,
+    td = _step(
+        env,
+        [
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+        ],
     )
-    td = _next_td(env.step(TensorDict({"action": pickup_actions}, batch_size=torch.Size([]))))
 
     assert int(td.get("resource_status")[0].item()) == WarehouseEnv.CARRIED
     assert int(td.get("resource_carrier")[0].item()) == 0
     assert int(td.get("carrying")[0].item()) == 0
 
-    # Place robot 0 directly on delivery station [7, 7] and execute INTERACT.
+    # Deliver the resource at [7, 7].
     env._positions[0] = env._delivery_station.clone()
-    deliver_actions = torch.tensor(
-        [WarehouseEnv.INTERACT, WarehouseEnv.NOOP, WarehouseEnv.NOOP, WarehouseEnv.NOOP],
-        dtype=torch.int64,
-    )
-    td_after_delivery = _next_td(
-        env.step(TensorDict({"action": deliver_actions}, batch_size=torch.Size([])))
+
+    td = _step(
+        env,
+        [
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+        ],
     )
 
-    assert int(td_after_delivery.get("resource_status")[0].item()) == WarehouseEnv.DELIVERED
-    assert int(td_after_delivery.get("resource_carrier")[0].item()) == -1
-    assert int(td_after_delivery.get("carrying")[0].item()) == -1
+    assert int(td.get("resource_status")[0].item()) == WarehouseEnv.DELIVERED
+    assert int(td.get("resource_carrier")[0].item()) == -1
+    assert int(td.get("carrying")[0].item()) == -1
 
 
 def test_heavy_resource_reservation_and_cooperative_pickup():
-    env = WarehouseEnv(grid_size=15, num_agents=4, max_steps=200, reservation_timeout=25)
+    env = WarehouseEnv()
     env.reset()
 
     # Heavy resource 2 is at [1, 13].
-    # Step 1: only robot 0 on [1, 13] interacts -> becomes RESERVED with owner=0.
-    env._positions = torch.tensor(
-        [[1, 13], [2, 13], [6, 6], [8, 8]],
-        dtype=torch.int64,
+    _place_robots(
+        env,
+        [
+            [1, 13],
+            [2, 13],
+            [6, 6],
+            [8, 8],
+        ],
     )
-    step1_actions = torch.tensor(
-        [WarehouseEnv.INTERACT, WarehouseEnv.NOOP, WarehouseEnv.NOOP, WarehouseEnv.NOOP],
-        dtype=torch.int64,
+
+    # Step 1: only robot 0 interacts and becomes the owner.
+    td1 = _step(
+        env,
+        [
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+        ],
     )
-    td1 = _next_td(env.step(TensorDict({"action": step1_actions}, batch_size=torch.Size([]))))
 
     assert int(td1.get("resource_status")[2].item()) == WarehouseEnv.RESERVED
     assert int(td1.get("resource_owner")[2].item()) == 0
-    assert int(td1.get("collab_status")[2].item()) == WarehouseEnv.COLLAB_WAITING_SUPPORTER
-
-    # Step 2: robot 0 on [1, 13] and adjacent supporter robot 1 on [2, 13] both INTERACT -> CARRIED.
-    step2_actions = torch.tensor(
-        [WarehouseEnv.INTERACT, WarehouseEnv.INTERACT, WarehouseEnv.NOOP, WarehouseEnv.NOOP],
-        dtype=torch.int64,
+    assert int(td1.get("resource_supporter")[2].item()) == -1
+    assert int(td1.get("collab_status")[2].item()) == (
+        WarehouseEnv.COLLAB_WAITING_SUPPORTER
     )
-    td2 = _next_td(env.step(TensorDict({"action": step2_actions}, batch_size=torch.Size([]))))
+
+    # Step 2: owner and adjacent supporter interact simultaneously.
+    td2 = _step(
+        env,
+        [
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+        ],
+    )
 
     assert int(td2.get("resource_status")[2].item()) == WarehouseEnv.CARRIED
     assert int(td2.get("resource_carrier")[2].item()) == 0
     assert int(td2.get("carrying")[0].item()) == 2
     assert int(td2.get("carrying")[1].item()) == -1
+
+    # Reservation fields must be cleared after pickup.
     assert int(td2.get("resource_owner")[2].item()) == -1
     assert int(td2.get("resource_supporter")[2].item()) == -1
+    assert int(td2.get("collab_status")[2].item()) == (
+        WarehouseEnv.COLLAB_NONE
+    )
+    assert int(td2.get("reservation_age")[2].item()) == 0
+
+
+def test_heavy_resource_can_be_picked_up_in_initial_timestep():
+    env = WarehouseEnv()
+    env.reset()
+
+    _place_robots(
+        env,
+        [
+            [1, 13],
+            [2, 13],
+            [6, 6],
+            [8, 8],
+        ],
+    )
+
+    td = _step(
+        env,
+        [
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+        ],
+    )
+
+    assert int(td.get("resource_status")[2].item()) == WarehouseEnv.CARRIED
+    assert int(td.get("resource_carrier")[2].item()) == 0
+    assert int(td.get("carrying")[0].item()) == 2
+
+    # No intermediate reservation should remain.
+    assert int(td.get("resource_owner")[2].item()) == -1
+    assert int(td.get("resource_supporter")[2].item()) == -1
+    assert int(td.get("collab_status")[2].item()) == (
+        WarehouseEnv.COLLAB_NONE
+    )
+
+
+def test_supporter_is_assigned_after_reservation():
+    env = WarehouseEnv()
+    env.reset()
+
+    _place_robots(
+        env,
+        [
+            [1, 13],
+            [2, 13],
+            [6, 6],
+            [8, 8],
+        ],
+    )
+
+    # Create reservation.
+    _step(
+        env,
+        [
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+        ],
+    )
+
+    # Robot 1 explicitly accepts the supporter role.
+    td = _step(
+        env,
+        [
+            WarehouseEnv.NOOP,
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+        ],
+    )
+
+    assert int(td.get("resource_status")[2].item()) == WarehouseEnv.RESERVED
+    assert int(td.get("resource_owner")[2].item()) == 0
+    assert int(td.get("resource_supporter")[2].item()) == 1
+    assert int(td.get("collab_status")[2].item()) == (
+        WarehouseEnv.COLLAB_SUPPORTER_READY
+    )
+
+
+def test_valid_supporter_is_not_replaced_arbitrarily():
+    env = WarehouseEnv()
+    env.reset()
+
+    # Robots 1 and 2 are both adjacent to the heavy resource.
+    _place_robots(
+        env,
+        [
+            [1, 13],
+            [2, 13],
+            [1, 12],
+            [8, 8],
+        ],
+    )
+
+    # Robot 0 creates the reservation.
+    _step(
+        env,
+        [
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+        ],
+    )
+
+    # Robot 1 becomes the assigned supporter.
+    _step(
+        env,
+        [
+            WarehouseEnv.NOOP,
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+        ],
+    )
+
+    # Robot 2 also interacts, but robot 1 remains adjacent and free.
+    td = _step(
+        env,
+        [
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+        ],
+    )
+
+    assert int(td.get("resource_supporter")[2].item()) == 1
+    assert int(td.get("collab_status")[2].item()) == (
+        WarehouseEnv.COLLAB_SUPPORTER_READY
+    )
+
+
+def test_supporter_is_replaced_when_leaving_adjacency():
+    env = WarehouseEnv()
+    env.reset()
+
+    _place_robots(
+        env,
+        [
+            [1, 13],
+            [2, 13],
+            [1, 12],
+            [8, 8],
+        ],
+    )
+
+    # Robot 0 creates the reservation.
+    _step(
+        env,
+        [
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+        ],
+    )
+
+    # Robot 1 becomes the supporter.
+    _step(
+        env,
+        [
+            WarehouseEnv.NOOP,
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+        ],
+    )
+
+    assert int(env._resource_supporter[2].item()) == 1
+
+    # Robot 1 moves away; robot 2 interacts from an adjacent cell.
+    td = _step(
+        env,
+        [
+            WarehouseEnv.NOOP,
+            WarehouseEnv.RIGHT,
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+        ],
+    )
+
+    assert int(td.get("resource_status")[2].item()) == WarehouseEnv.RESERVED
+    assert int(td.get("resource_owner")[2].item()) == 0
+    assert int(td.get("resource_supporter")[2].item()) == 2
+    assert int(td.get("collab_status")[2].item()) == (
+        WarehouseEnv.COLLAB_SUPPORTER_READY
+    )
+
+
+def test_replacement_supporter_can_complete_cooperative_pickup():
+    env = WarehouseEnv()
+    env.reset()
+
+    _place_robots(
+        env,
+        [
+            [1, 13],
+            [2, 13],
+            [1, 12],
+            [8, 8],
+        ],
+    )
+
+    # Create reservation and assign robot 1 as supporter.
+    _step(
+        env,
+        [
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+        ],
+    )
+    _step(
+        env,
+        [
+            WarehouseEnv.NOOP,
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+        ],
+    )
+
+    # Robot 1 leaves; robot 2 replaces it.
+    _step(
+        env,
+        [
+            WarehouseEnv.NOOP,
+            WarehouseEnv.RIGHT,
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+        ],
+    )
+
+    # The owner and replacement supporter interact simultaneously.
+    td = _step(
+        env,
+        [
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+        ],
+    )
+
+    assert int(td.get("resource_status")[2].item()) == WarehouseEnv.CARRIED
+    assert int(td.get("resource_carrier")[2].item()) == 0
+    assert int(td.get("carrying")[0].item()) == 2
+
+    assert int(td.get("resource_owner")[2].item()) == -1
+    assert int(td.get("resource_supporter")[2].item()) == -1
+    assert int(td.get("collab_status")[2].item()) == (
+        WarehouseEnv.COLLAB_NONE
+    )
 
 
 def test_reservation_timeout_releases_to_available():
-    env = WarehouseEnv(grid_size=15, num_agents=4, max_steps=200, reservation_timeout=25)
+    env = WarehouseEnv(reservation_timeout=25)
     env.reset()
 
-    # Place robot 0 on heavy resource 2 at [1, 13] and reserve it.
-    env._positions = torch.tensor(
-        [[1, 13], [5, 5], [6, 6], [8, 8]],
-        dtype=torch.int64,
-    )
-    noop_actions = torch.zeros((4,), dtype=torch.int64)
-    interact_r0 = torch.tensor(
-        [WarehouseEnv.INTERACT, WarehouseEnv.NOOP, WarehouseEnv.NOOP, WarehouseEnv.NOOP],
-        dtype=torch.int64,
+    _place_robots(
+        env,
+        [
+            [1, 13],
+            [5, 5],
+            [6, 6],
+            [8, 8],
+        ],
     )
 
-    td = _next_td(env.step(TensorDict({"action": interact_r0}, batch_size=torch.Size([]))))
+    # Create reservation.
+    td = _step(
+        env,
+        [
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+        ],
+    )
+
     assert int(td.get("resource_status")[2].item()) == WarehouseEnv.RESERVED
 
-    # Advance 24 more steps (total age reaches 25 at the 25th step after reservation).
+    # Advance until the reservation expires.
     for _ in range(24):
-        td = _next_td(env.step(TensorDict({"action": noop_actions}, batch_size=torch.Size([]))))
+        td = _step(env, [WarehouseEnv.NOOP] * 4)
 
     assert int(td.get("resource_status")[2].item()) == WarehouseEnv.AVAILABLE
     assert int(td.get("resource_owner")[2].item()) == -1
     assert int(td.get("resource_supporter")[2].item()) == -1
     assert int(td.get("collab_status")[2].item()) == WarehouseEnv.COLLAB_NONE
+    assert int(td.get("reservation_age")[2].item()) == 0
+
+
+def test_owner_interactions_do_not_reset_reservation_timeout():
+    env = WarehouseEnv(reservation_timeout=4)
+    env.reset()
+
+    _place_robots(
+        env,
+        [
+            [1, 13],
+            [5, 5],
+            [6, 6],
+            [8, 8],
+        ],
+    )
+
+    # First interaction creates the reservation (age becomes 1).
+    td = _step(
+        env,
+        [
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+        ],
+    )
+
+    assert int(td.get("resource_status")[2].item()) == WarehouseEnv.RESERVED
+    assert int(td.get("reservation_age")[2].item()) == 1
+
+    # Further owner interactions must not reset the timer.
+    td = _step(
+        env,
+        [
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+        ],
+    )
+    assert int(td.get("reservation_age")[2].item()) == 2
+
+    td = _step(
+        env,
+        [
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+        ],
+    )
+    assert int(td.get("reservation_age")[2].item()) == 3
+
+    # Reservation expires at the original deadline.
+    td = _step(
+        env,
+        [
+            WarehouseEnv.INTERACT,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+            WarehouseEnv.NOOP,
+        ],
+    )
+
+    assert int(td.get("resource_status")[2].item()) == WarehouseEnv.AVAILABLE
+    assert int(td.get("resource_owner")[2].item()) == -1
+    assert int(td.get("resource_supporter")[2].item()) == -1
+    assert int(td.get("collab_status")[2].item()) == WarehouseEnv.COLLAB_NONE
+    assert int(td.get("reservation_age")[2].item()) == 0
 
 
 def test_truncation_at_max_steps():
-    env = WarehouseEnv(grid_size=15, num_agents=4, max_steps=5, reservation_timeout=25)
+    env = WarehouseEnv(max_steps=5)
     env.reset()
-    noop_actions = torch.zeros((4,), dtype=torch.int64)
 
     for step_idx in range(5):
-        td = _next_td(env.step(TensorDict({"action": noop_actions}, batch_size=torch.Size([]))))
+        td = _step(env, [WarehouseEnv.NOOP] * 4)
+
         if step_idx < 4:
             assert not bool(td.get("truncated").item())
             assert not bool(td.get("done").item())

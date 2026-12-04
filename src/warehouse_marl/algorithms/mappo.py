@@ -51,14 +51,12 @@ class MAPPO:
         self.max_grad_norm = max_grad_norm
         self.normalize_advantages = normalize_advantages
 
+    
     @torch.no_grad()
-    def compute_advantages(
-        self,
-        rollout: TensorDict,
-        next_global_state: torch.Tensor,
-    ) -> TensorDict:
+    def compute_advantages(self, rollout: TensorDict) -> TensorDict:
         """
-        Compute GAE advantages and value returns on a rollout TensorDict of shape (T,).
+        Compute GAE using the actual next global state stored
+        for every transition in the rollout.
         """
         team_rewards = extract_team_reward(rollout.get("reward"))
         dones = rollout.get("done").squeeze(-1).to(dtype=torch.bool)
@@ -74,20 +72,22 @@ class MAPPO:
             else None
         )
 
+        # V(s_t)
         critic_out = self.critic(rollout.clone())
-        values = critic_out.get("state_value").squeeze(-1).to(dtype=torch.float32)
+        values = critic_out.get("state_value").squeeze(-1)
 
+        # V(s_{t+1}) for every transition, including episode boundaries.
         next_td = TensorDict(
-            {"global_state": next_global_state},
-            batch_size=torch.Size([]),
-            device=next_global_state.device,
+            {"global_state": rollout.get("next_global_state")},
+            batch_size=rollout.batch_size,
+            device=rollout.device,
         )
-        next_value = self.critic(next_td).get("state_value").squeeze()
+        next_values = self.critic(next_td).get("state_value").squeeze(-1)
 
         advantages, returns = compute_gae(
             team_rewards=team_rewards,
             values=values,
-            next_value=next_value,
+            next_values=next_values,
             dones=dones,
             gamma=self.gamma,
             gae_lambda=self.gae_lambda,
@@ -98,7 +98,9 @@ class MAPPO:
         rollout.set("advantage", advantages)
         rollout.set("return", returns)
         rollout.set("old_state_value", values)
+
         return rollout
+
 
     def update(self, rollout: TensorDict) -> dict[str, float]:
         """

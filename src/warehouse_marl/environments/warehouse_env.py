@@ -63,6 +63,38 @@ class WarehouseEnv(EnvBase):
         reservation_timeout: int = 25,
         device: str | torch.device = "cpu",
     ):
+
+        # The current warehouse layout is defined for a fixed 15x15 grid
+        # and exactly four homogeneous robots.
+        if grid_size != 15:
+            raise ValueError(
+                f"grid_size must be 15 for the current warehouse layout, "
+                f"received {grid_size}."
+            )
+
+        if num_agents != 4:
+            raise ValueError(
+                f"num_agents must be 4 for the current warehouse layout, "
+                f"received {num_agents}."
+            )
+
+        if not isinstance(max_steps, int) or isinstance(max_steps, bool):
+            raise TypeError("max_steps must be an integer.")
+
+        if max_steps <= 0:
+            raise ValueError("max_steps must be greater than zero.")
+
+        if (
+            not isinstance(reservation_timeout, int)
+            or isinstance(reservation_timeout, bool)
+        ):
+            raise TypeError("reservation_timeout must be an integer.")
+
+        if reservation_timeout <= 0:
+            raise ValueError(
+                "reservation_timeout must be greater than zero."
+            )
+        
         self.grid_size = grid_size
         self.num_agents = num_agents
         self.max_steps = max_steps
@@ -157,7 +189,8 @@ class WarehouseEnv(EnvBase):
             device=device,
         )
 
-        # Steps elapsed since reservation was created/updated.
+        # Steps elapsed since the reservation was created.
+        # The timer is not reset by subsequent interactions.
         self._reservation_age = torch.zeros(
             (self.num_resources,),
             dtype=torch.int64,
@@ -361,27 +394,77 @@ class WarehouseEnv(EnvBase):
     # ---------------------------------------------------------
 
     def _clear_reservation(self, resource_id: int):
+        """Clear all reservation-related fields for a resource."""
         self._resource_owner[resource_id] = -1
         self._resource_supporter[resource_id] = -1
         self._collab_status[resource_id] = self.COLLAB_NONE
         self._reservation_age[resource_id] = 0
 
     def _release_reservation(self, resource_id: int):
+        """
+        Release a reservation and make the resource available again.
+
+        The owner and supporter assignments are both discarded.
+        """
         if self._resource_status[resource_id] == self.RESERVED:
             self._resource_status[resource_id] = self.AVAILABLE
+
         self._clear_reservation(resource_id)
 
+    def _is_valid_supporter(
+        self,
+        resource_id: int,
+        supporter_id: int,
+        positions: list,
+        carrying: list,
+    ) -> bool:
+        """
+        Check whether an assigned supporter is still eligible.
+
+        A supporter must:
+        - be a different robot from the owner;
+        - not carry another resource;
+        - remain adjacent to the heavy resource.
+        """
+        if supporter_id < 0 or supporter_id >= self.num_agents:
+            return False
+
+        owner_id = int(self._resource_owner[resource_id].item())
+
+        if supporter_id == owner_id:
+            return False
+
+        if carrying[supporter_id] != -1:
+            return False
+
+        rx = int(self._resource_positions[resource_id, 0].item())
+        ry = int(self._resource_positions[resource_id, 1].item())
+
+        distance = (
+            abs(positions[supporter_id][0] - rx)
+            + abs(positions[supporter_id][1] - ry)
+        )
+
+        return distance == 1
+
     def _update_reservations_timeout(self):
-        for r in range(self.num_resources):
-            if self._resource_status[r] != self.RESERVED:
-                self._reservation_age[r] = 0
+        """
+        Advance reservation timers and release expired reservations.
+
+        The timer starts when a reservation is created and is never
+        reset by owner interactions or supporter replacement.
+        """
+        for resource_id in range(self.num_resources):
+            if self._resource_status[resource_id] != self.RESERVED:
+                self._reservation_age[resource_id] = 0
                 continue
 
-            age = int(self._reservation_age[r].item()) + 1
+            age = int(self._reservation_age[resource_id].item()) + 1
+
             if age >= self.reservation_timeout:
-                self._release_reservation(r)
+                self._release_reservation(resource_id)
             else:
-                self._reservation_age[r] = age
+                self._reservation_age[resource_id] = age
 
     # ---------------------------------------------------------
     # OBSERVATIONS AND GLOBAL STATE
@@ -694,18 +777,28 @@ class WarehouseEnv(EnvBase):
 
     def _resolve_interactions(self, actions):
         """
-        Resolve deliveries, single-step pickups, and reservations.
+        Resolve deliveries, single-step pickups, and heavy reservations.
 
         Standard resource:
             A free robot on the resource cell executing INTERACT picks
             it up in a single step.
 
         Heavy resource:
-            A free robot on the resource cell and an adjacent free robot
-            (Manhattan distance == 1) executing INTERACT simultaneously
-            complete pickup in a single step. If only one side interacts,
-            the resource is marked RESERVED and tracks owner/supporter
-            until completed or released after reservation_timeout steps.
+            A free robot on the resource cell becomes the reservation
+            owner by interacting.
+
+            A second free robot adjacent to the resource can become
+            the supporter by interacting.
+
+            The owner and supporter must interact simultaneously to
+            complete the cooperative pickup.
+
+            The owner remains fixed until pickup or reservation timeout.
+            The supporter can be replaced if it becomes unavailable,
+            leaves the adjacent cells, or starts carrying a resource.
+
+            The reservation timeout is not renewed by further
+            interactions or supporter replacement.
         """
         actions_list = actions.tolist()
         positions = self._positions.tolist()
@@ -753,113 +846,202 @@ class WarehouseEnv(EnvBase):
         # -----------------------------------------------------
         for resource_id in range(self.num_resources):
             status = int(self._resource_status[resource_id].item())
+
             if status not in (self.AVAILABLE, self.RESERVED):
                 continue
 
-            if int(self._resource_types[resource_id].item()) != self.HEAVY:
+            if (
+                int(self._resource_types[resource_id].item())
+                != self.HEAVY
+            ):
                 continue
 
             rx, ry = resource_positions[resource_id]
-            current_owner = int(self._resource_owner[resource_id].item())
-            current_supporter = int(
+
+            # -------------------------------------------------
+            # 2A. RESOURCE CURRENTLY AVAILABLE
+            # -------------------------------------------------
+            if status == self.AVAILABLE:
+                owner_candidates = [
+                    agent_id
+                    for agent_id in range(self.num_agents)
+                    if (
+                        positions[agent_id] == [rx, ry]
+                        and actions_list[agent_id] == self.INTERACT
+                        and carrying[agent_id] == -1
+                        and agent_id not in used_agents
+                    )
+                ]
+
+                if not owner_candidates:
+                    continue
+
+                owner_id = min(owner_candidates)
+
+                # Look for a supporter interacting in the same step.
+                supporter_candidates = [
+                    agent_id
+                    for agent_id in range(self.num_agents)
+                    if (
+                        agent_id != owner_id
+                        and actions_list[agent_id] == self.INTERACT
+                        and carrying[agent_id] == -1
+                        and agent_id not in used_agents
+                        and (
+                            abs(positions[agent_id][0] - rx)
+                            + abs(positions[agent_id][1] - ry)
+                        ) == 1
+                    )
+                ]
+
+                if supporter_candidates:
+                    supporter_id = min(supporter_candidates)
+
+                    # Cooperative pickup completed immediately.
+                    self._resource_status[resource_id] = self.CARRIED
+                    self._resource_carrier[resource_id] = owner_id
+                    self._carrying[owner_id] = resource_id
+
+                    carrying[owner_id] = resource_id
+
+                    used_agents.add(owner_id)
+                    used_agents.add(supporter_id)
+
+                    self._clear_reservation(resource_id)
+
+                    team_reward += 2.0
+                    continue
+
+                # No supporter available: create a reservation.
+                self._resource_status[resource_id] = self.RESERVED
+                self._resource_owner[resource_id] = owner_id
+                self._resource_supporter[resource_id] = -1
+                self._collab_status[resource_id] = (
+                    self.COLLAB_WAITING_SUPPORTER
+                )
+                self._reservation_age[resource_id] = 0
+
+                used_agents.add(owner_id)
+                continue
+
+            # -------------------------------------------------
+            # 2B. RESOURCE ALREADY RESERVED
+            # -------------------------------------------------
+            owner_id = int(
+                self._resource_owner[resource_id].item()
+            )
+
+            supporter_id = int(
                 self._resource_supporter[resource_id].item()
             )
 
-            # Determine eligible carrier (on resource cell).
-            carrier_candidates = [
-                i
-                for i in range(self.num_agents)
-                if (
-                    positions[i] == [rx, ry]
-                    and actions_list[i] == self.INTERACT
-                    and carrying[i] == -1
-                    and i not in used_agents
-                    and (current_owner in (-1, i))
-                )
-            ]
-
-            picked_up = False
-            for carrier_id in carrier_candidates:
-                helper_candidates = [
-                    j
-                    for j in range(self.num_agents)
-                    if (
-                        j != carrier_id
-                        and actions_list[j] == self.INTERACT
-                        and carrying[j] == -1
-                        and j not in used_agents
-                        and (current_supporter in (-1, j))
-                        and (
-                            abs(positions[j][0] - rx)
-                            + abs(positions[j][1] - ry)
-                        )
-                        == 1
-                    )
-                ]
-
-                if not helper_candidates:
-                    continue
-
-                helper_id = min(helper_candidates)
-
-                self._resource_status[resource_id] = self.CARRIED
-                self._resource_carrier[resource_id] = carrier_id
-                self._carrying[carrier_id] = resource_id
-                self._clear_reservation(resource_id)
-
-                carrying[carrier_id] = resource_id
-                used_agents.add(carrier_id)
-                used_agents.add(helper_id)
-
-                team_reward += 2.0
-                picked_up = True
-                break
-
-            if picked_up:
+            # Defensive consistency check.
+            if owner_id < 0 or owner_id >= self.num_agents:
+                self._release_reservation(resource_id)
                 continue
 
-            # If not picked up in a single step, register/update reservation
-            # when an eligible agent interacts on or adjacent to the resource.
-            if carrier_candidates:
-                owner_id = min(carrier_candidates)
-                self._resource_status[resource_id] = self.RESERVED
-                self._resource_owner[resource_id] = owner_id
-                self._reservation_age[resource_id] = 0
-                used_agents.add(owner_id)
+            # Check whether the current supporter is still eligible.
+            if not self._is_valid_supporter(
+                resource_id=resource_id,
+                supporter_id=supporter_id,
+                positions=positions,
+                carrying=carrying,
+            ):
+                self._resource_supporter[resource_id] = -1
+                supporter_id = -1
 
-                adj_supporters = [
-                    j
-                    for j in range(self.num_agents)
+            # -------------------------------------------------
+            # 2C. ASSIGN OR REPLACE SUPPORTER
+            # -------------------------------------------------
+            if supporter_id == -1:
+                replacement_candidates = [
+                    agent_id
+                    for agent_id in range(self.num_agents)
                     if (
-                        j != owner_id
-                        and actions_list[j] == self.INTERACT
-                        and carrying[j] == -1
-                        and j not in used_agents
-                        and (current_supporter in (-1, j))
+                        agent_id != owner_id
+                        and actions_list[agent_id] == self.INTERACT
+                        and carrying[agent_id] == -1
+                        and agent_id not in used_agents
                         and (
-                            abs(positions[j][0] - rx)
-                            + abs(positions[j][1] - ry)
-                        )
-                        == 1
+                            abs(positions[agent_id][0] - rx)
+                            + abs(positions[agent_id][1] - ry)
+                        ) == 1
                     )
                 ]
-                if adj_supporters:
-                    supp_id = min(adj_supporters)
-                    self._resource_supporter[resource_id] = supp_id
-                    self._collab_status[resource_id] = (
-                        self.COLLAB_SUPPORTER_READY
-                    )
-                    used_agents.add(supp_id)
-                else:
-                    self._collab_status[resource_id] = (
-                        self.COLLAB_WAITING_SUPPORTER
-                    )
+
+                if replacement_candidates:
+                    supporter_id = min(replacement_candidates)
+
+                    self._resource_supporter[resource_id] = supporter_id
+
+            # Keep collaboration state synchronized with the assignment.
+            if supporter_id == -1:
+                self._collab_status[resource_id] = (
+                    self.COLLAB_WAITING_SUPPORTER
+                )
+            else:
+                self._collab_status[resource_id] = (
+                    self.COLLAB_SUPPORTER_READY
+                )
+
+            # -------------------------------------------------
+            # 2D. COOPERATIVE PICKUP
+            # -------------------------------------------------
+            owner_ready = (
+                positions[owner_id] == [rx, ry]
+                and actions_list[owner_id] == self.INTERACT
+                and carrying[owner_id] == -1
+                and owner_id not in used_agents
+            )
+
+            supporter_ready = (
+                supporter_id != -1
+                and actions_list[supporter_id] == self.INTERACT
+                and carrying[supporter_id] == -1
+                and supporter_id not in used_agents
+                and self._is_valid_supporter(
+                    resource_id=resource_id,
+                    supporter_id=supporter_id,
+                    positions=positions,
+                    carrying=carrying,
+                )
+            )
+
+            if owner_ready and supporter_ready:
+                self._resource_status[resource_id] = self.CARRIED
+                self._resource_carrier[resource_id] = owner_id
+                self._carrying[owner_id] = resource_id
+
+                carrying[owner_id] = resource_id
+
+                used_agents.add(owner_id)
+                used_agents.add(supporter_id)
+
+                self._clear_reservation(resource_id)
+
+                team_reward += 2.0
+                continue
+
+            # An interaction by the owner does not renew the timer.
+            if owner_ready:
+                used_agents.add(owner_id)
+
+            # A previously assigned supporter may interact while
+            # waiting for the owner, but cannot be used elsewhere
+            # during the same timestep.
+            if (
+                supporter_id != -1
+                and actions_list[supporter_id] == self.INTERACT
+                and supporter_id not in used_agents
+            ):
+                used_agents.add(supporter_id)
 
         # -----------------------------------------------------
-        # 3. STANDARD RESOURCE PICKUPS (SINGLE STEP)
+        # 3. STANDARD RESOURCE PICKUPS
         # -----------------------------------------------------
         for resource_id in range(self.num_resources):
             status = int(self._resource_status[resource_id].item())
+
             if status not in (self.AVAILABLE, self.RESERVED):
                 continue
 
@@ -870,17 +1052,15 @@ class WarehouseEnv(EnvBase):
                 continue
 
             rx, ry = resource_positions[resource_id]
-            current_owner = int(self._resource_owner[resource_id].item())
 
             candidates = [
-                i
-                for i in range(self.num_agents)
+                agent_id
+                for agent_id in range(self.num_agents)
                 if (
-                    positions[i] == [rx, ry]
-                    and actions_list[i] == self.INTERACT
-                    and carrying[i] == -1
-                    and i not in used_agents
-                    and (current_owner in (-1, i))
+                    positions[agent_id] == [rx, ry]
+                    and actions_list[agent_id] == self.INTERACT
+                    and carrying[agent_id] == -1
+                    and agent_id not in used_agents
                 )
             ]
 
@@ -892,10 +1072,11 @@ class WarehouseEnv(EnvBase):
             self._resource_status[resource_id] = self.CARRIED
             self._resource_carrier[resource_id] = agent_id
             self._carrying[agent_id] = resource_id
-            self._clear_reservation(resource_id)
 
             carrying[agent_id] = resource_id
             used_agents.add(agent_id)
+
+            self._clear_reservation(resource_id)
 
             team_reward += 1.0
 

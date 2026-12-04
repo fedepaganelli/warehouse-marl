@@ -177,6 +177,7 @@ def collect_rollout(
         step_out = env.step(step_input)
         next_td = _get_next_subtd(step_out)
 
+        next_global_state_t = next_td.get("global_state").detach().clone()
         reward_t = next_td.get("reward").detach().clone()
         done_t = next_td.get("done").detach().clone()
         terminated_t = next_td.get("terminated").detach().clone()
@@ -186,6 +187,7 @@ def collect_rollout(
             {
                 "observation": current_td.get("observation").detach().clone(),
                 "global_state": current_td.get("global_state").detach().clone(),
+                "next_global_state": next_global_state_t,
                 "action": policy_td.get("action").detach().clone(),
                 "sample_log_prob": policy_td.get("sample_log_prob").detach().clone(),
                 "reward": reward_t,
@@ -305,8 +307,7 @@ def main() -> None:
         )
         recent_episodes.extend(finished)
 
-        next_global_state = current_td.get("global_state")
-        rollout = mappo.compute_advantages(rollout, next_global_state)
+        rollout = mappo.compute_advantages(rollout)
         train_metrics = mappo.update(rollout)
 
         if update % args.save_interval == 0 or update == args.total_updates:
