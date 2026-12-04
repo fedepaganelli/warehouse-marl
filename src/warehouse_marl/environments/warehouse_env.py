@@ -1171,6 +1171,106 @@ class WarehouseEnv(EnvBase):
             device=self.device,
         )
 
+    
+    def state_dict(self) -> dict:
+        """
+        Return a complete snapshot of the environment state.
+
+        The snapshot includes dynamic state, configuration and the
+        environment-specific random generator state.
+        """
+        tensor_attributes = (
+            "_positions",
+            "_obstacle_map",
+            "_delivery_station",
+            "_resource_positions",
+            "_resource_types",
+            "_resource_status",
+            "_resource_carrier",
+            "_resource_owner",
+            "_resource_supporter",
+            "_collab_status",
+            "_reservation_age",
+            "_carrying",
+        )
+
+        state = {
+            "grid_size": self.grid_size,
+            "num_agents": self.num_agents,
+            "max_steps": self.max_steps,
+            "reservation_timeout": self.reservation_timeout,
+            "step_count": self._step_count,
+            "mission_completed": self._mission_completed,
+            "rng_state": self.rng.get_state().clone(),
+        }
+
+        for name in tensor_attributes:
+            state[name] = getattr(self, name).detach().clone()
+
+        return state
+
+    def load_state_dict(self, state: dict) -> None:
+        """
+        Restore a previously saved environment snapshot.
+
+        Raises an error if the snapshot belongs to an incompatible
+        environment configuration.
+        """
+        expected_config = {
+            "grid_size": self.grid_size,
+            "num_agents": self.num_agents,
+            "max_steps": self.max_steps,
+            "reservation_timeout": self.reservation_timeout,
+        }
+
+        for key, expected_value in expected_config.items():
+            saved_value = state.get(key)
+
+            if saved_value != expected_value:
+                raise ValueError(
+                    f"Incompatible environment checkpoint: "
+                    f"{key}={saved_value}, expected {expected_value}."
+                )
+
+        tensor_attributes = (
+            "_positions",
+            "_obstacle_map",
+            "_delivery_station",
+            "_resource_positions",
+            "_resource_types",
+            "_resource_status",
+            "_resource_carrier",
+            "_resource_owner",
+            "_resource_supporter",
+            "_collab_status",
+            "_reservation_age",
+            "_carrying",
+        )
+
+        for name in tensor_attributes:
+            if name not in state:
+                raise KeyError(
+                    f"Missing environment state field: {name}"
+                )
+
+            saved_tensor = state[name].to(
+                device=self.device,
+                dtype=getattr(self, name).dtype,
+            )
+
+            if saved_tensor.shape != getattr(self, name).shape:
+                raise ValueError(
+                    f"Invalid shape for {name}: "
+                    f"{tuple(saved_tensor.shape)}"
+                )
+
+            setattr(self, name, saved_tensor.clone())
+
+        self._step_count = int(state["step_count"])
+        self._mission_completed = bool(state["mission_completed"])
+
+        self.rng.set_state(state["rng_state"].cpu())
+
     # ---------------------------------------------------------
     # RANDOM SEED
     # ---------------------------------------------------------

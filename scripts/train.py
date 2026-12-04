@@ -21,7 +21,7 @@ from warehouse_marl.algorithms.critic import CentralizedCritic
 from warehouse_marl.algorithms.losses import extract_team_reward
 from warehouse_marl.algorithms.mappo import MAPPO
 from warehouse_marl.environments.warehouse_env import WarehouseEnv
-from warehouse_marl.utils.checkpoint import load_checkpoint, save_checkpoint
+from warehouse_marl.utils.checkpoint import load_checkpoint, save_checkpoint, restore_rng_state
 
 
 def load_yaml_config(config_path: str | Path | None) -> dict[str, Any]:
@@ -241,6 +241,13 @@ def main() -> None:
     args = parse_args()
     device = torch.device(args.device)
 
+    ckpt_dir = Path(args.checkpoint_dir)
+
+    if not ckpt_dir.is_absolute():
+        ckpt_dir = REPO_ROOT / ckpt_dir
+
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    
     env = WarehouseEnv(
         grid_size=args.grid_size,
         num_agents=args.num_agents,
@@ -281,7 +288,10 @@ def main() -> None:
         normalize_advantages=args.normalize_advantages,
     )
 
+    
     start_update = 1
+    recent_episodes: list[dict[str, float]] = []
+
     if args.resume_from:
         ckpt = load_checkpoint(
             path=args.resume_from,
@@ -290,13 +300,50 @@ def main() -> None:
             mappo=mappo,
             map_location=device,
         )
-        start_update = int(ckpt.get("update", 0)) + 1
 
-    run_config = vars(args)
-    ckpt_dir = Path(args.checkpoint_dir)
+        required_fields = (
+            "environment_state",
+            "current_tensordict",
+            "rng_state",
+        )
 
-    recent_episodes: list[dict[str, float]] = []
-    current_td = env.reset()
+        missing = [
+            key for key in required_fields
+            if key not in ckpt
+        ]
+
+        if missing:
+            raise ValueError(
+                "This checkpoint does not contain the state required "
+                "for exact training continuation. Missing: "
+                + ", ".join(missing)
+            )
+
+        env.load_state_dict(ckpt["environment_state"])
+
+        current_td = TensorDict(
+            ckpt["current_tensordict"],
+            batch_size=env.batch_size,
+            device=device,
+        )
+
+        recent_episodes = ckpt.get("recent_episodes", [])
+
+        restore_rng_state(
+            ckpt["rng_state"],
+            env=env,
+        )
+
+        start_update = int(ckpt["update"]) + 1
+
+        print(
+            f"Resuming training from update {start_update} "
+            f"(checkpoint update={ckpt['update']})."
+        )
+
+    else:
+        current_td = env.reset()
+
 
     for update in range(start_update, args.total_updates + 1):
         rollout, current_td, finished = collect_rollout(
@@ -318,7 +365,10 @@ def main() -> None:
                 mappo=mappo,
                 update=update,
                 seed=args.seed,
-                config=run_config,
+                config=None,
+                env=env,
+                current_td=current_td,
+                recent_episodes=recent_episodes,
             )
 
         if update % args.log_interval == 0 or update == start_update:
