@@ -29,6 +29,14 @@ MOVE_DELTAS: dict[int, tuple[int, int]] = {
     WarehouseEnv.RIGHT: (1, 0),
 }
 
+ACTION_NAMES = (
+    "NOOP",
+    "UP",
+    "DOWN",
+    "LEFT",
+    "RIGHT",
+    "INTERACT",
+)
 
 RESOURCE_SNAPSHOT_KEYS = (
     "resource_status",
@@ -555,19 +563,15 @@ def _count_resource_events(
     return counters
 
 
+
 def _classify_step_actions(
     env: WarehouseEnv,
     prev_td: TensorDict,
     actions: torch.Tensor,
     before: dict[str, torch.Tensor | None],
     after: dict[str, torch.Tensor | None],
-) -> dict[str, int]:
-    """
-    Classify blocked movements, robot conflicts, NOOP actions,
-    and ineffective INTERACT actions for one timestep.
-
-    All metrics count agent-steps, except resource-event counters.
-    """
+) -> dict[str, Any]:
+    """Classify movement blocks and unproductive actions per agent."""
     grid_size = env.grid_size
     num_agents = env.num_agents
 
@@ -582,82 +586,63 @@ def _classify_step_actions(
     )
 
     candidates: list[tuple[int, int] | None] = [None] * num_agents
-    out_or_obs_blocked = [False] * num_agents
-
+    static_blocked = [False] * num_agents
+    robot_conflict = [False] * num_agents
     actions_list = actions.tolist()
 
-    # -------------------------------------------------------------
-    # 1. MOVEMENT CANDIDATES AND STATIC OBSTACLES
-    # -------------------------------------------------------------
+    # Candidate positions and static obstacles/walls.
     for agent_id, action in enumerate(actions_list):
         if action not in MOVE_DELTAS:
             continue
 
         dx, dy = MOVE_DELTAS[action]
-
         cx = prev_coords[agent_id][0] + dx
         cy = prev_coords[agent_id][1] + dy
-
         candidates[agent_id] = (cx, cy)
 
-        if not (
-            0 <= cx < grid_size
-            and 0 <= cy < grid_size
-        ):
-            out_or_obs_blocked[agent_id] = True
-
+        if not (0 <= cx < grid_size and 0 <= cy < grid_size):
+            static_blocked[agent_id] = True
         elif bool(obstacle_map[cy, cx].item()):
-            out_or_obs_blocked[agent_id] = True
+            static_blocked[agent_id] = True
 
-    # -------------------------------------------------------------
-    # 2. ROBOT-ROBOT CONFLICTS
-    # -------------------------------------------------------------
-    robot_conflict = [False] * num_agents
-
+    # Robot-robot conflicts.
     for i in range(num_agents):
         candidate_i = candidates[i]
 
-        if candidate_i is None or out_or_obs_blocked[i]:
+        if candidate_i is None or static_blocked[i]:
             continue
 
         for j in range(i + 1, num_agents):
             candidate_j = candidates[j]
 
-            if (
-                candidate_j is not None
-                and candidate_j == candidate_i
-            ):
+            if candidate_j is not None and candidate_j == candidate_i:
                 robot_conflict[i] = True
                 robot_conflict[j] = True
 
-        # The environment conservatively blocks movement into
-        # any cell occupied in the previous timestep.
+        # The environment blocks entry into cells occupied
+        # at the beginning of the timestep.
         for j in range(num_agents):
             if i != j and prev_coords[j] == candidate_i:
                 robot_conflict[i] = True
 
-    # -------------------------------------------------------------
-    # 3. MOVEMENT METRICS
-    # -------------------------------------------------------------
-    obstacle_or_wall_blocks = sum(out_or_obs_blocked)
-
-    robot_collision_agent_steps = sum(robot_conflict)
-
-    blocked_moves = sum(
-        1
-        for agent_id, action in enumerate(actions_list)
-        if (
+    blocked_by_agent = [
+        int(
             action in MOVE_DELTAS
-            and (
-                out_or_obs_blocked[agent_id]
-                or robot_conflict[agent_id]
-            )
+            and (static_blocked[i] or robot_conflict[i])
         )
-    )
+        for i, action in enumerate(actions_list)
+    ]
 
-    # -------------------------------------------------------------
-    # 4. UNPRODUCTIVE ACTIONS
-    # -------------------------------------------------------------
+    static_blocks_by_agent = [
+        int(action in MOVE_DELTAS and static_blocked[i])
+        for i, action in enumerate(actions_list)
+    ]
+
+    robot_conflicts_by_agent = [
+        int(action in MOVE_DELTAS and robot_conflict[i])
+        for i, action in enumerate(actions_list)
+    ]
+
     productive_agents = _get_productive_interactors(
         env=env,
         before=before,
@@ -665,30 +650,33 @@ def _classify_step_actions(
         actions=actions,
     )
 
-    noop_agent_steps = sum(
-        action == env.NOOP
+    noop_by_agent = [
+        int(action == env.NOOP)
         for action in actions_list
-    )
+    ]
 
-    wasted_interact_agent_steps = sum(
-        action == env.INTERACT
-        and agent_id not in productive_agents
+    wasted_interact_by_agent = [
+        int(
+            action == env.INTERACT
+            and agent_id not in productive_agents
+        )
         for agent_id, action in enumerate(actions_list)
-    )
-
-    unproductive_agent_steps = (
-        blocked_moves
-        + noop_agent_steps
-        + wasted_interact_agent_steps
-    )
+    ]
 
     return {
-        "blocked_moves": blocked_moves,
-        "obstacle_or_wall_blocks": obstacle_or_wall_blocks,
-        "robot_collision_agent_steps": robot_collision_agent_steps,
-        "noop_agent_steps": noop_agent_steps,
-        "wasted_interact_agent_steps": wasted_interact_agent_steps,
-        "unproductive_agent_steps": unproductive_agent_steps,
+        "blocked_moves": sum(blocked_by_agent),
+        "obstacle_or_wall_blocks": sum(static_blocks_by_agent),
+        "robot_collision_agent_steps": sum(robot_conflicts_by_agent),
+        "noop_agent_steps": sum(noop_by_agent),
+        "wasted_interact_agent_steps": sum(wasted_interact_by_agent),
+        "unproductive_agent_steps": (
+            sum(blocked_by_agent)
+            + sum(noop_by_agent)
+            + sum(wasted_interact_by_agent)
+        ),
+        "blocked_by_agent": blocked_by_agent,
+        "static_blocks_by_agent": static_blocks_by_agent,
+        "robot_conflicts_by_agent": robot_conflicts_by_agent,
     }
 
 
@@ -719,14 +707,33 @@ def evaluate_episode(
         "supporter_replacements": 0,
     }
 
+    action_counts = np.zeros(
+        (env.num_agents, len(ACTION_NAMES)),
+        dtype=np.int64,
+    )
+    probability_sums = np.zeros_like(action_counts, dtype=np.float64)
+
+    visited_positions = [set() for _ in range(env.num_agents)]
+
+    initial_positions = _denormalize_positions(
+        current_td.get("observation")[:, :2],
+        env.grid_size,
+    )
+
+    for agent_id, position in enumerate(initial_positions):
+        visited_positions[agent_id].add(position)
+
+    agent_blocked = [0] * env.num_agents
+    agent_static_blocks = [0] * env.num_agents
+    agent_robot_conflicts = [0] * env.num_agents
+
     is_terminated = False
     is_truncated = False
 
     while True:
         before = _extract_env_snapshot(current_td)
 
-        # Decentralized execution:
-        # the actor receives only local observations.
+        # Decentralized execution: actors receive only local observations.
         obs_only_td = TensorDict(
             {
                 "observation": current_td.get("observation"),
@@ -742,6 +749,15 @@ def evaluate_episode(
             )
 
         actions = policy_td.get("action")
+        logits = policy_td.get("action_logits")
+        probabilities = torch.softmax(logits, dim=-1)
+
+        actions_cpu = actions.detach().cpu().tolist()
+        probabilities_cpu = probabilities.detach().cpu().numpy()
+
+        for agent_id, action in enumerate(actions_cpu):
+            action_counts[agent_id, action] += 1
+            probability_sums[agent_id] += probabilities_cpu[agent_id]
 
         step_input = current_td.clone()
         step_input.set("action", actions)
@@ -751,9 +767,7 @@ def evaluate_episode(
 
         after = _extract_env_snapshot(next_td)
 
-        # ---------------------------------------------------------
-        # ACTION METRICS
-        # ---------------------------------------------------------
+        # Action metrics.
         step_counts = _classify_step_actions(
             env=env,
             prev_td=current_td,
@@ -763,11 +777,19 @@ def evaluate_episode(
         )
 
         for key, value in step_counts.items():
-            totals[key] += value
+            if isinstance(value, int):
+                totals[key] += value
 
-        # ---------------------------------------------------------
-        # RESOURCE METRICS
-        # ---------------------------------------------------------
+        for agent_id in range(env.num_agents):
+            agent_blocked[agent_id] += step_counts["blocked_by_agent"][agent_id]
+            agent_static_blocks[agent_id] += (
+                step_counts["static_blocks_by_agent"][agent_id]
+            )
+            agent_robot_conflicts[agent_id] += (
+                step_counts["robot_conflicts_by_agent"][agent_id]
+            )
+
+        # Resource metrics.
         resource_events = _count_resource_events(
             env=env,
             before=before,
@@ -777,9 +799,16 @@ def evaluate_episode(
         for key, value in resource_events.items():
             totals[key] += value
 
-        # ---------------------------------------------------------
-        # REWARD AND TERMINATION
-        # ---------------------------------------------------------
+        # Track distinct visited cells.
+        current_positions = _denormalize_positions(
+            next_td.get("observation")[:, :2],
+            env.grid_size,
+        )
+
+        for agent_id, position in enumerate(current_positions):
+            visited_positions[agent_id].add(position)
+
+        # Reward and termination.
         reward_t = next_td.get("reward")
         done_t = next_td.get("done")
         terminated_t = next_td.get("terminated")
@@ -805,7 +834,7 @@ def evaluate_episode(
             fallback_td=current_td,
         )
 
-    return {
+    result = {
         "return": ep_return,
         "length": float(ep_steps),
         "completed": 1.0 if is_terminated else 0.0,
@@ -816,29 +845,45 @@ def evaluate_episode(
         },
     }
 
+    # Per-agent diagnostics.
+    for agent_id in range(env.num_agents):
+        result[f"blocked_agent_{agent_id}"] = float(
+            agent_blocked[agent_id]
+        )
+        result[f"static_blocks_agent_{agent_id}"] = float(
+            agent_static_blocks[agent_id]
+        )
+        result[f"robot_conflicts_agent_{agent_id}"] = float(
+            agent_robot_conflicts[agent_id]
+        )
+        result[f"visited_positions_agent_{agent_id}"] = float(
+            len(visited_positions[agent_id])
+        )
+
+        for action_id, action_name in enumerate(ACTION_NAMES):
+            result[
+                f"action_rate_agent_{agent_id}_{action_name}"
+            ] = (
+                float(action_counts[agent_id, action_id] / ep_steps)
+                if ep_steps > 0 else 0.0
+            )
+
+            result[
+                f"policy_prob_agent_{agent_id}_{action_name}"
+            ] = (
+                float(probability_sums[agent_id, action_id] / ep_steps)
+                if ep_steps > 0 else 0.0
+            )
+
+    return result
+
+
 
 def summarize_results(
     episodes: list[dict[str, float]],
 ) -> dict[str, Any]:
     if not episodes:
         raise ValueError("Cannot summarize an empty episode list.")
-
-    metric_keys = (
-        "blocked_moves",
-        "obstacle_or_wall_blocks",
-        "robot_collision_agent_steps",
-        "noop_agent_steps",
-        "wasted_interact_agent_steps",
-        "unproductive_agent_steps",
-        "standard_pickups",
-        "standard_deliveries",
-        "heavy_pickups",
-        "heavy_deliveries",
-        "reservations_created",
-        "reservations_expired",
-        "supporter_assignments",
-        "supporter_replacements",
-    )
 
     summary: dict[str, Any] = {
         "num_episodes": len(episodes),
@@ -861,12 +906,25 @@ def summarize_results(
         ),
     }
 
+    base_keys = {
+        "return",
+        "length",
+        "completed",
+        "truncated",
+    }
+
+    metric_keys = [
+        key for key in episodes[0]
+        if key not in base_keys
+    ]
+
     for key in metric_keys:
         summary[f"mean_{key}"] = float(
             np.mean([episode[key] for episode in episodes])
         )
 
     return summary
+
 
 
 def print_summary(
@@ -876,9 +934,9 @@ def print_summary(
     summary: dict[str, Any],
 ) -> None:
     print()
-    print("=" * 64)
+    print("=" * 72)
     print("WAREHOUSE MARL - EVALUATION RESULTS")
-    print("=" * 64)
+    print("=" * 72)
 
     print(
         f"Checkpoint: {checkpoint_path} "
@@ -891,9 +949,9 @@ def print_summary(
         f"Mode: {mode} | Episodes: {summary['num_episodes']}"
     )
 
-    print("-" * 64)
+    print("-" * 72)
     print("PERFORMANCE")
-    print("-" * 64)
+    print("-" * 72)
 
     print(
         f"Mean Return:                 "
@@ -913,9 +971,9 @@ def print_summary(
         f"{summary['mean_length']:7.2f} steps"
     )
 
-    print("-" * 64)
+    print("-" * 72)
     print("RESOURCE EVENTS (mean per episode)")
-    print("-" * 64)
+    print("-" * 72)
 
     resource_metrics = (
         ("standard_pickups", "Standard Pickups"),
@@ -930,13 +988,13 @@ def print_summary(
 
     for key, label in resource_metrics:
         print(
-            f"{label + ':':30s}"
-            f"{summary[f'mean_{key}']:7.2f}"
+            f"{label + ':':34s}"
+            f"{summary[f'mean_{key}']:8.2f}"
         )
 
-    print("-" * 64)
+    print("-" * 72)
     print("ACTION EFFICIENCY (mean agent-steps per episode)")
-    print("-" * 64)
+    print("-" * 72)
 
     action_metrics = (
         ("blocked_moves", "Blocked Moves"),
@@ -949,11 +1007,54 @@ def print_summary(
 
     for key, label in action_metrics:
         print(
-            f"{label + ':':30s}"
-            f"{summary[f'mean_{key}']:7.2f}"
+            f"{label + ':':34s}"
+            f"{summary[f'mean_{key}']:8.2f}"
         )
 
-    print("=" * 64)
+    print("-" * 72)
+    print("PER-AGENT DIAGNOSTICS")
+    print("-" * 72)
+
+    for agent_id in range(4):
+        print(f"\nAgent {agent_id}")
+
+        print(
+            f"  Distinct visited positions: "
+            f"{summary[f'mean_visited_positions_agent_{agent_id}']:.2f}"
+        )
+        print(
+            f"  Blocked moves:              "
+            f"{summary[f'mean_blocked_agent_{agent_id}']:.2f}"
+        )
+        print(
+            f"  Static obstacle/wall blocks:"
+            f" {summary[f'mean_static_blocks_agent_{agent_id}']:.2f}"
+        )
+        print(
+            f"  Robot conflicts:             "
+            f"{summary[f'mean_robot_conflicts_agent_{agent_id}']:.2f}"
+        )
+
+        print("  Action frequencies:")
+
+        for action_name in ACTION_NAMES:
+            rate = summary[
+                f"mean_action_rate_agent_{agent_id}_{action_name}"
+            ]
+
+            print(f"    {action_name:10s}: {rate * 100:6.2f}%")
+
+        print("  Mean policy probabilities:")
+
+        for action_name in ACTION_NAMES:
+            probability = summary[
+                f"mean_policy_prob_agent_{agent_id}_{action_name}"
+            ]
+
+            print(f"    {action_name:10s}: {probability * 100:6.2f}%")
+
+    print()
+    print("=" * 72)
 
 
 def main() -> None:
