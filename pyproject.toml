@@ -14,6 +14,7 @@ dependencies = [
     "pyyaml",
     "torch>=2.15",
     "torchrl>=0.15,<0.16",
+    "websockets>=13,<18",
 ]
 
 [tool.setuptools.packages.find]
