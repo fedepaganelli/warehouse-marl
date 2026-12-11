@@ -3,9 +3,57 @@ import pytest
 import torch
 
 from warehouse_marl.algorithms.losses import (
+    compute_gae,
     compute_mappo_losses,
     normalize_advantages,
 )
+
+
+def test_gae_does_not_bootstrap_after_termination():
+    advantages, returns = compute_gae(
+        team_rewards=torch.tensor([1.0]),
+        values=torch.tensor([0.5]),
+        next_values=torch.tensor([10.0]),
+        dones=torch.tensor([True]),
+        terminated=torch.tensor([True]),
+        truncated=torch.tensor([False]),
+        gamma=0.9,
+        gae_lambda=0.95,
+    )
+
+    torch.testing.assert_close(advantages, torch.tensor([0.5]))
+    torch.testing.assert_close(returns, torch.tensor([1.0]))
+
+
+def test_gae_bootstraps_after_truncation():
+    advantages, returns = compute_gae(
+        team_rewards=torch.tensor([1.0]),
+        values=torch.tensor([0.5]),
+        next_values=torch.tensor([10.0]),
+        dones=torch.tensor([True]),
+        terminated=torch.tensor([False]),
+        truncated=torch.tensor([True]),
+        gamma=0.9,
+        gae_lambda=0.95,
+    )
+
+    torch.testing.assert_close(advantages, torch.tensor([9.5]))
+    torch.testing.assert_close(returns, torch.tensor([10.0]))
+
+
+def test_gae_does_not_propagate_across_episode_boundary():
+    advantages, _ = compute_gae(
+        team_rewards=torch.tensor([0.0, 1.0]),
+        values=torch.tensor([0.0, 0.0]),
+        next_values=torch.tensor([0.0, 0.0]),
+        dones=torch.tensor([True, False]),
+        terminated=torch.tensor([True, False]),
+        truncated=torch.tensor([False, False]),
+        gamma=0.9,
+        gae_lambda=0.95,
+    )
+
+    torch.testing.assert_close(advantages, torch.tensor([0.0, 1.0]))
 
 
 def test_normalize_advantages_zero_mean_and_unit_std():

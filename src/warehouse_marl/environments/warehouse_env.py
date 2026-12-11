@@ -63,6 +63,7 @@ class WarehouseEnv(EnvBase):
         num_agents: int = 4,
         max_steps: int = 200,
         reservation_timeout: int = 25,
+        include_goal_features: bool = False,
         progress_reward_scale: float = 0.0,
         progress_shaping_gamma: float = 0.99,
         device: str | torch.device = "cpu",
@@ -104,11 +105,15 @@ class WarehouseEnv(EnvBase):
 
         if not 0.0 <= progress_shaping_gamma <= 1.0:
             raise ValueError("progress_shaping_gamma must be in [0, 1].")
-        
+
+        if not isinstance(include_goal_features, bool):
+            raise TypeError("include_goal_features must be a boolean.")
+
         self.grid_size = grid_size
         self.num_agents = num_agents
         self.max_steps = max_steps
         self.reservation_timeout = reservation_timeout
+        self.include_goal_features = include_goal_features
         self.progress_reward_scale = float(progress_reward_scale)
         self.progress_shaping_gamma = float(progress_shaping_gamma)
 
@@ -162,7 +167,11 @@ class WarehouseEnv(EnvBase):
             device=device,
         )
 
-        self._path_distances = self._build_path_distances()
+        # Shortest-path distances are only needed by optional features.
+        self._path_distances = None
+
+        if self.include_goal_features or self.progress_reward_scale > 0.0:
+            self._path_distances = self._build_path_distances()
 
         # Dynamic resource state:
         # 0 = AVAILABLE, 1 = RESERVED, 2 = CARRIED, 3 = DELIVERED.
@@ -246,7 +255,9 @@ class WarehouseEnv(EnvBase):
         # carrying one-hot (3)
         # remaining time (1)
         # next-goal relative position (2) and resource type (2)
-        self.local_obs_dim = 2 + 6 * 9 + 3 + 1 + 2 + 2
+        self.local_obs_dim = 2 + 6 * 9 + 3 + 1
+        if self.include_goal_features:
+            self.local_obs_dim += 4
 
         # Centralized state for the Critic:
         # robot positions: num_agents * 2
@@ -751,18 +762,16 @@ class WarehouseEnv(EnvBase):
             device=self.device,
         )
 
-        goal_features = self._get_agent_goal_features()
+        observation_parts = [
+            normalized_positions,
+            local_maps.flatten(start_dim=1),
+            carrying_one_hot,
+            remaining_time,
+        ]
+        if self.include_goal_features:
+            observation_parts.append(self._get_agent_goal_features())
 
-        observation = torch.cat(
-            [
-                normalized_positions,
-                local_maps.flatten(start_dim=1),
-                carrying_one_hot,
-                remaining_time,
-                goal_features,
-            ],
-            dim=-1,
-        )
+        observation = torch.cat(observation_parts, dim=-1)
 
         # Centralized state for the Critic.
         normalized_resources = self._normalize_positions(
@@ -1276,7 +1285,9 @@ class WarehouseEnv(EnvBase):
             dtype=torch.int64,
         )
 
-        potential_before = self._navigation_potential()
+        potential_before = None
+        if self.progress_reward_scale > 0.0:
+            potential_before = self._navigation_potential()
 
         # All movements are resolved from the same timestep.
         self._resolve_movements(actions)
@@ -1287,15 +1298,18 @@ class WarehouseEnv(EnvBase):
         # Advance reservation ages and release expired reservations.
         self._update_reservations_timeout()
 
-        potential_after = self._navigation_potential()
-        progress_reward = self.progress_reward_scale * (
-            self.progress_shaping_gamma * potential_after - potential_before
-        )
+        progress_reward = 0.0
+        if potential_before is not None:
+            potential_after = self._navigation_potential()
+            progress_reward = self.progress_reward_scale * (
+                self.progress_shaping_gamma * potential_after - potential_before
+            )
+            progress_reward = float(progress_reward.item())
 
         self._step_count += 1
 
         # Shared team reward.
-        team_reward = -0.01 + interaction_reward + float(progress_reward.item())
+        team_reward = -0.01 + interaction_reward + progress_reward
 
         mission_complete = bool(
             torch.all(
@@ -1379,6 +1393,9 @@ class WarehouseEnv(EnvBase):
             "num_agents": self.num_agents,
             "max_steps": self.max_steps,
             "reservation_timeout": self.reservation_timeout,
+            "include_goal_features": self.include_goal_features,
+            "progress_reward_scale": self.progress_reward_scale,
+            "progress_shaping_gamma": self.progress_shaping_gamma,
             "step_count": self._step_count,
             "mission_completed": self._mission_completed,
             "rng_state": self.rng.get_state().clone(),
@@ -1401,6 +1418,9 @@ class WarehouseEnv(EnvBase):
             "num_agents": self.num_agents,
             "max_steps": self.max_steps,
             "reservation_timeout": self.reservation_timeout,
+            "include_goal_features": self.include_goal_features,
+            "progress_reward_scale": self.progress_reward_scale,
+            "progress_shaping_gamma": self.progress_shaping_gamma,
         }
 
         for key, expected_value in expected_config.items():

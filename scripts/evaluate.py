@@ -82,6 +82,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-steps", type=int, default=200)
     parser.add_argument("--reservation-timeout", type=int, default=25)
     parser.add_argument("--hidden-dim", type=int, default=128)
+    parser.add_argument(
+        "--include-goal-features",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override whether local observations include goal features.",
+    )
+    parser.add_argument(
+        "--progress-reward-scale",
+        type=float,
+        default=None,
+        help="Override the navigation reward-shaping scale.",
+    )
+    parser.add_argument(
+        "--gamma",
+        type=float,
+        default=None,
+        help="Override the potential-based shaping discount.",
+    )
 
     parser.add_argument(
         "--stochastic",
@@ -1062,11 +1080,46 @@ def main() -> None:
 
     device = torch.device(args.device)
 
+    checkpoint_metadata = torch.load(
+        args.checkpoint,
+        map_location=device,
+        weights_only=True,
+    )
+    saved_config = checkpoint_metadata.get("config", {})
+    if not isinstance(saved_config, dict):
+        saved_config = {}
+
+    include_goal_features = (
+        args.include_goal_features
+        if args.include_goal_features is not None
+        else saved_config.get("include_goal_features", False)
+    )
+    progress_reward_scale = (
+        args.progress_reward_scale
+        if args.progress_reward_scale is not None
+        else saved_config.get("progress_reward_scale", 0.0)
+    )
+    progress_shaping_gamma = (
+        args.gamma
+        if args.gamma is not None
+        else saved_config.get("gamma", 0.99)
+    )
+
+    print(
+        "Evaluation configuration | "
+        f"Goal features: {include_goal_features} | "
+        f"Reward shaping: {progress_reward_scale} | "
+        f"Shaping gamma: {progress_shaping_gamma}"
+    )
+
     env = WarehouseEnv(
         grid_size=args.grid_size,
         num_agents=args.num_agents,
         max_steps=args.max_steps,
         reservation_timeout=args.reservation_timeout,
+        include_goal_features=include_goal_features,
+        progress_reward_scale=progress_reward_scale,
+        progress_shaping_gamma=progress_shaping_gamma,
         device=device,
     )
 

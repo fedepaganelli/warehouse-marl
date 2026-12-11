@@ -105,6 +105,12 @@ def parse_args() -> argparse.Namespace:
         default=env_cfg.get("progress_reward_scale", 0.0),
         help="Scale for obstacle-aware potential-based navigation shaping.",
     )
+    parser.add_argument(
+        "--include-goal-features",
+        action=argparse.BooleanOptionalAction,
+        default=env_cfg.get("include_goal_features", False),
+        help="Include goal-guidance features in local observations.",
+    )
 
     parser.add_argument("--hidden-dim", type=int, default=net_cfg.get("hidden_dim", 128))
     parser.add_argument(
@@ -287,6 +293,7 @@ def main() -> None:
         num_agents=args.num_agents,
         max_steps=args.max_steps,
         reservation_timeout=args.reservation_timeout,
+        include_goal_features=args.include_goal_features,
         progress_reward_scale=args.progress_reward_scale,
         progress_shaping_gamma=args.gamma,
         device=device,
@@ -443,7 +450,7 @@ def main() -> None:
                 mappo=mappo,
                 update=update,
                 seed=args.seed,
-                config=None,
+                config=vars(args),
                 env=env,
                 current_td=current_td,
                 recent_episodes=recent_episodes,

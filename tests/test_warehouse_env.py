@@ -56,7 +56,7 @@ def test_specs_and_dimensions():
     assert env.action_spec.n == 6
     assert tuple(env.action_spec.shape) == (4,)
 
-    expected_local_obs_dim = 2 + 6 * 9 + 3 + 1 + 2 + 2  # 64
+    expected_local_obs_dim = 2 + 6 * 9 + 3 + 1  # 60
     assert env.local_obs_dim == expected_local_obs_dim
     assert tuple(
         env.observation_spec["observation"].shape
@@ -70,6 +70,29 @@ def test_specs_and_dimensions():
 
     assert env.observation_spec["resource_status"].n == 4
     assert env.observation_spec["collab_status"].n == 3
+
+
+def test_goal_features_are_opt_in():
+    env = WarehouseEnv()
+    assert env.include_goal_features is False
+    assert env.local_obs_dim == 60
+    assert env.reset().get("observation").shape == (4, 60)
+
+    goal_env = WarehouseEnv(include_goal_features=True)
+    assert goal_env.local_obs_dim == 64
+    assert goal_env.reset().get("observation").shape == (4, 64)
+
+
+def test_reward_shaping_is_disabled_by_default():
+    env = WarehouseEnv()
+    env.reset()
+
+    next_td = _step(env, [WarehouseEnv.NOOP] * 4)
+
+    torch.testing.assert_close(
+        next_td.get("reward"),
+        torch.full((4, 1), -0.01),
+    )
 
 
 def test_invalid_environment_configuration():

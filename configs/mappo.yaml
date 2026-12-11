@@ -1,8 +1,8 @@
 experiment:
-  name: mappo_goal_guided
+  name: mappo_no_comm
   seed: 42
   device: cpu
-  checkpoint_dir: checkpoints/mappo_goal_guided
+  checkpoint_dir: checkpoints/mappo_no_comm
   save_interval: 50
   log_interval: 10
 
@@ -11,7 +11,8 @@ environment:
   num_agents: 4
   max_steps: 200
   reservation_timeout: 25
-  progress_reward_scale: 0.1
+  include_goal_features: false
+  progress_reward_scale: 0.0
 
 network:
   hidden_dim: 128
