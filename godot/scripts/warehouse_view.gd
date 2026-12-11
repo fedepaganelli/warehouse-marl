@@ -13,8 +13,13 @@ const ROBOT_COLORS = [
 var _built: bool = false
 var _grid_size: int = 15
 var _robot_nodes: Array[Node3D] = []
+var _cargo_anchors_by_id: Dictionary = {}
 var _resource_nodes: Array[Node3D] = []
 var _robot_tweens: Array[Variant] = []
+var _resource_tweens: Array[Variant] = []
+var _resource_statuses: Array[String] = []
+var _carried_resource_carriers: Array[int] = []
+var _carry_lift_offsets: Array[float] = []
 var _last_yaw: Array[float] = []
 var _robot_positioned: Array[bool] = []
 var _station_position: Vector2i = Vector2i(7, 7)
@@ -24,11 +29,32 @@ static func robot_color_for(agent_id: int) -> Color:
 	return ROBOT_COLORS[posmod(agent_id, ROBOT_COLORS.size())]
 
 
+func _ready() -> void:
+	set_process(true)
+
+
 func apply_state(state: Dictionary) -> void:
 	if not _built:
 		_build_warehouse(state)
 	_update_robots(state)
 	_update_resources(state)
+
+
+func _process(_delta: float) -> void:
+	sync_carried_resources()
+
+
+func sync_carried_resources() -> void:
+	# Keep this explicit so the client can synchronize cargo immediately after
+	# applying a WebSocket state, as well as on every rendered frame.
+	for index in range(_resource_nodes.size()):
+		var carrier_id := _carried_resource_carriers[index]
+		if carrier_id < 0 or not _cargo_anchors_by_id.has(carrier_id):
+			continue
+		var cargo_anchor: Marker3D = _cargo_anchors_by_id[carrier_id]
+		var resource: Node3D = _resource_nodes[index]
+		resource.global_position = cargo_anchor.global_position + Vector3.UP * _carry_lift_offsets[index]
+		resource.global_rotation = cargo_anchor.global_rotation
 
 
 func grid_to_world(coordinate: Array, height: float = 0.0) -> Vector3:
@@ -172,11 +198,11 @@ func _build_lighting_and_camera() -> void:
 	var camera := Camera3D.new()
 	camera.name = "WarehouseCamera"
 	camera.projection = Camera3D.PROJECTION_ORTHOGONAL
-	camera.size = float(_grid_size) * CELL_SIZE * 1.75
+	camera.size = float(_grid_size) * CELL_SIZE * 1.2
+	add_child(camera)
 	camera.position = view_center + Vector3(0.0, 27.0, 26.0)
 	camera.look_at(view_center, Vector3.UP)
-	add_child(camera)
-	camera.current = true
+	camera.make_current()
 
 
 func _build_robots(robot_states: Array) -> void:
@@ -184,8 +210,9 @@ func _build_robots(robot_states: Array) -> void:
 	var sensor_material := _make_material(Color("#17212b"), 0.3, 0.1)
 	for index in range(robot_states.size()):
 		var robot_state: Dictionary = robot_states[index]
+		var agent_id := int(robot_state.get("id", index))
 		var robot := Node3D.new()
-		robot.name = "Robot_%d" % int(robot_state.get("id", index))
+		robot.name = "Robot_%d" % agent_id
 		add_child(robot)
 		var body_material := _make_material(robot_color_for(index), 0.48, 0.16)
 		_add_cylinder(robot, 0.39, 0.48, Vector3(0.0, 0.3, 0.0), body_material, "Body")
@@ -193,7 +220,12 @@ func _build_robots(robot_states: Array) -> void:
 		_add_cylinder(robot, 0.19, 0.13, Vector3(0.0, 0.69, 0.0), top_material, "SensorMount")
 		_add_cylinder(robot, 0.075, 0.08, Vector3(0.0, 0.78, 0.0), sensor_material, "Sensor")
 		_add_box(robot, Vector3(0.18, 0.1, 0.19), Vector3(0.0, 0.59, -0.29), top_material, "DirectionNose")
+		var cargo_anchor := Marker3D.new()
+		cargo_anchor.name = "CargoAnchor"
+		cargo_anchor.position = Vector3(0.0, 0.96, -0.08)
+		robot.add_child(cargo_anchor)
 		_robot_nodes.append(robot)
+		_cargo_anchors_by_id[agent_id] = cargo_anchor
 		_robot_tweens.append(null)
 		_last_yaw.append(0.0)
 		_robot_positioned.append(false)
@@ -215,6 +247,10 @@ func _create_resource_model(resource_state: Dictionary, index: int) -> Node3D:
 	resource.set_meta("reserved_marker", reserved_marker)
 	resource.set_meta("crate_height", crate_size.y)
 	_resource_nodes.append(resource)
+	_resource_tweens.append(null)
+	_resource_statuses.append(str(resource_state.get("status", "available")))
+	_carried_resource_carriers.append(-1)
+	_carry_lift_offsets.append(0.0)
 	return resource
 
 
@@ -242,7 +278,7 @@ func _update_robots(state: Dictionary) -> void:
 		var action: Variant = robot_state.get("last_action")
 		if action is Dictionary:
 			var action_name := str(action.get("name", ""))
-			var target_yaw := _yaw_for_action(action_name)
+			var target_yaw: Variant = _yaw_for_action(action_name)
 			if target_yaw != null and not is_equal_approx(_last_yaw[index], float(target_yaw)):
 				_last_yaw[index] = float(target_yaw)
 				var rotation_tween := create_tween()
@@ -271,22 +307,92 @@ func _update_resources(state: Dictionary) -> void:
 		var resource_state: Dictionary = resources[index]
 		var resource: Node3D = _resource_nodes[index]
 		var status := str(resource_state.get("status", "available"))
+		var previous_status := _resource_statuses[index]
 		var marker: MeshInstance3D = resource.get_meta("reserved_marker")
 		marker.visible = status == "reserved"
 		resource.visible = true
 		match status:
 			"available", "reserved":
-				resource.position = grid_to_world(resource_state.get("position", [0, 0]), 0.02)
-			"carried":
-				var carrier: Variant = resource_state.get("carrier")
-				if carrier is int and int(carrier) >= 0 and int(carrier) < robots.size():
-					var carrier_position: Array = robots[int(carrier)].get("position", [0, 0])
-					var carry_height := float(resource.get_meta("crate_height")) + 0.35
-					resource.position = grid_to_world(carrier_position, carry_height)
+				var was_carried := _carried_resource_carriers[index] >= 0
+				_carried_resource_carriers[index] = -1
+				_carry_lift_offsets[index] = 0.0
+				var available_position := grid_to_world(resource_state.get("position", [0, 0]), 0.02)
+				if previous_status == "carried" or was_carried:
+					_animate_resource(index, available_position, 0.24)
 				else:
+					resource.position = available_position
+			"carried":
+				var carrier_id := _find_carrier_id(resource_state, robots)
+				if carrier_id >= 0 and _cargo_anchors_by_id.has(carrier_id):
+					if _carried_resource_carriers[index] != carrier_id or previous_status != "carried":
+						_carried_resource_carriers[index] = carrier_id
+						_animate_pickup(index)
+				else:
+					_carried_resource_carriers[index] = -1
+					_carry_lift_offsets[index] = 0.0
 					resource.position = grid_to_world(resource_state.get("position", [0, 0]), 0.02)
 			"delivered":
 				var station_offset := Vector3((index % 2) * 0.42 - 0.21, 0.02, floori(float(index) / 2.0) * 0.42 - 0.21)
-				resource.position = _cell_center(_station_position.x, _station_position.y) + station_offset
+				var delivered_position := _cell_center(_station_position.x, _station_position.y) + station_offset
+				var was_carried := _carried_resource_carriers[index] >= 0
+				_carried_resource_carriers[index] = -1
+				_carry_lift_offsets[index] = 0.0
+				if previous_status != "delivered" or was_carried:
+					_animate_resource(index, delivered_position, 0.42)
+				elif not _resource_tween_active(index) and resource.position.distance_squared_to(delivered_position) > 0.001:
+					resource.position = delivered_position
 			_:
+				_carried_resource_carriers[index] = -1
+				_carry_lift_offsets[index] = 0.0
 				resource.position = grid_to_world(resource_state.get("position", [0, 0]), 0.02)
+		_resource_statuses[index] = status
+
+
+func _resource_tween_active(index: int) -> bool:
+	return _resource_tweens[index] != null and _resource_tweens[index].is_valid()
+
+
+func _animate_pickup(index: int) -> void:
+	if _resource_tween_active(index):
+		_resource_tweens[index].kill()
+	_carry_lift_offsets[index] = -0.82
+	_resource_tweens[index] = create_tween()
+	_resource_tweens[index].set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
+	_resource_tweens[index].tween_method(
+		Callable(self, "_set_carry_lift_offset").bind(index),
+		-0.82,
+		0.0,
+		0.38
+	)
+
+
+func _set_carry_lift_offset(value: float, index: int) -> void:
+	_carry_lift_offsets[index] = value
+
+
+func _find_carrier_id(resource_state: Dictionary, robots: Array) -> int:
+	var resource_id := int(resource_state.get("id", -1))
+	for index in range(robots.size()):
+		var carried_resource: Variant = robots[index].get("carrying_resource")
+		if _is_numeric_id(carried_resource) and int(carried_resource) == resource_id:
+			var agent_id := int(robots[index].get("id", index))
+			if _cargo_anchors_by_id.has(agent_id):
+				return agent_id
+
+	var carrier_id: Variant = resource_state.get("carrier")
+	if _is_numeric_id(carrier_id) and _cargo_anchors_by_id.has(int(carrier_id)):
+		return int(carrier_id)
+	return -1
+
+
+func _is_numeric_id(value: Variant) -> bool:
+	return typeof(value) == TYPE_INT or typeof(value) == TYPE_FLOAT
+
+
+func _animate_resource(index: int, target: Vector3, duration: float) -> void:
+	if _resource_tween_active(index):
+		_resource_tweens[index].kill()
+	var resource: Node3D = _resource_nodes[index]
+	_resource_tweens[index] = resource.create_tween()
+	_resource_tweens[index].set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
+	_resource_tweens[index].tween_property(resource, "position", target, duration)

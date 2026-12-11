@@ -5,6 +5,7 @@ import json
 from typing import Any
 
 from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
 
 from warehouse_marl.bridge.visualization import PROTOCOL_VERSION, WarehouseVisualizationRunner
 
@@ -100,6 +101,10 @@ class WarehouseWebSocketServer:
             await self._send_json(websocket, self.runner.state())
             async for raw_message in websocket:
                 await self._handle_message(websocket, raw_message)
+        except ConnectionClosed:
+            # A Godot process may exit or reconnect without completing the
+            # WebSocket close handshake. Release the single-client slot quietly.
+            print("Visualization client disconnected.")
         finally:
             self._client_active = False
 

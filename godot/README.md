@@ -1,13 +1,12 @@
 # Warehouse MARL visualization
 
 This is a procedural 3D visualization client for the Python Warehouse MARL
-WebSocket server. It targets Godot 4.3 or newer and uses only built-in Godot
+WebSocket server. It targets Godot 4.8 and uses only built-in Godot
 nodes, meshes, materials, controls, tweens, and `WebSocketPeer`. No external
 assets or plugins are required.
 
-Godot was not installed in the development environment, so this project could
-not be opened or run locally. The scripts use the Godot 4 WebSocketPeer polling
-API and conservative Godot 4 GDScript features.
+The project was imported and run headlessly with Godot 4.8. The scripts use the
+Godot 4 WebSocketPeer polling API and built-in GDScript features.
 
 ## Run
 
@@ -19,7 +18,7 @@ From the repository root, start the Python simulation server first:
   --seed 123
 ```
 
-Then open `godot/` in Godot 4.3+ and run the project (F6/F5, or the Run Project
+Then open `godot/` in Godot 4.8 and run the project (F6/F5, or the Run Project
 button). The client attempts to connect automatically to
 `ws://127.0.0.1:8765`; use **Connect / Reconnect** if the Python server was
 started later or the connection was interrupted.
@@ -48,4 +47,7 @@ resource rules, reservations, cooperation, or agent decisions.
 The 15×15 floor, shelf blocks, delivery station, four color-coded robots, four
 crates, camera, lighting, and HUD are generated procedurally. Robot and resource
 nodes are created from the first state and updated from subsequent server
-messages; robot movement is animated with Godot tweens.
+messages. Robot movement is animated with Godot tweens, and each carried crate
+tracks its carrier's cargo anchor in world space every frame. Pickup and
+delivery animate the crate between its world position and its carried or
+station pose.

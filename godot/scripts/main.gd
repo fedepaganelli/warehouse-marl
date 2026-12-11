@@ -56,6 +56,10 @@ func _process(delta: float) -> void:
 				continue
 			_handle_packet(packet.get_string_from_utf8())
 
+	# Resource transforms follow the carrier anchor, not the last network
+	# snapshot. Synchronize after packet handling and on every client frame.
+	warehouse_view.sync_carried_resources()
+
 	if is_playing and not awaiting_response and has_state and not bool(latest_state.get("done", false)):
 		playback_elapsed += delta
 		if playback_elapsed >= playback_interval:
