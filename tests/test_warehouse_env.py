@@ -95,6 +95,42 @@ def test_reward_shaping_is_disabled_by_default():
     )
 
 
+def test_navigation_potential_increases_towards_available_resource():
+    env = WarehouseEnv(progress_reward_scale=0.1)
+    env.reset()
+    _place_robots(env, [[4, 1], [9, 7], [1, 8], [13, 7]])
+
+    potential_before = env._navigation_potential()
+    env._positions[0] = torch.tensor([3, 1], device=env.device)
+    potential_after = env._navigation_potential()
+
+    # Agent 0 moves one shortest-path step closer to resource 0. The
+    # team potential is the negative mean distance over four agents.
+    torch.testing.assert_close(
+        potential_after - potential_before,
+        torch.tensor(0.25, device=env.device),
+    )
+
+
+def test_navigation_potential_increases_towards_station_while_carrying():
+    env = WarehouseEnv(progress_reward_scale=0.1)
+    env.reset()
+    _place_robots(env, [[7, 1], [9, 7], [1, 8], [13, 7]])
+    env._resource_status[0] = env.CARRIED
+    env._resource_carrier[0] = 0
+    env._carrying[0] = 0
+
+    potential_before = env._navigation_potential()
+    env._positions[0] = torch.tensor([7, 2], device=env.device)
+    potential_after = env._navigation_potential()
+
+    # Agent 0 moves one shortest-path step towards the station at (7, 7).
+    torch.testing.assert_close(
+        potential_after - potential_before,
+        torch.tensor(0.25, device=env.device),
+    )
+
+
 def test_invalid_environment_configuration():
     with pytest.raises(ValueError, match="grid_size must be 15"):
         WarehouseEnv(grid_size=10)

@@ -80,19 +80,40 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-steps",
         type=int,
-        default=200,
+        default=None,
     )
 
     parser.add_argument(
         "--reservation-timeout",
         type=int,
-        default=25,
+        default=None,
     )
 
     parser.add_argument(
         "--hidden-dim",
         type=int,
-        default=128,
+        default=None,
+    )
+
+    parser.add_argument(
+        "--include-goal-features",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override whether the local observation includes goal features.",
+    )
+
+    parser.add_argument(
+        "--progress-reward-scale",
+        type=float,
+        default=None,
+        help="Override the navigation reward-shaping scale.",
+    )
+
+    parser.add_argument(
+        "--gamma",
+        type=float,
+        default=None,
+        help="Override the potential-based shaping discount.",
     )
 
     parser.add_argument(
@@ -110,13 +131,16 @@ def parse_args() -> argparse.Namespace:
 
     args = parser.parse_args()
 
-    if args.max_steps <= 0:
+    if args.max_steps is not None and args.max_steps <= 0:
         parser.error("--max-steps must be positive.")
 
-    if args.reservation_timeout <= 0:
+    if (
+        args.reservation_timeout is not None
+        and args.reservation_timeout <= 0
+    ):
         parser.error("--reservation-timeout must be positive.")
 
-    if args.hidden_dim <= 0:
+    if args.hidden_dim is not None and args.hidden_dim <= 0:
         parser.error("--hidden-dim must be positive.")
 
     if args.grid_every < 0:
@@ -592,11 +616,71 @@ def main() -> None:
 
     device = torch.device(args.device)
 
+    checkpoint_metadata = torch.load(
+        args.checkpoint,
+        map_location=device,
+        weights_only=True,
+    )
+    saved_config = checkpoint_metadata.get("config", {})
+    if not isinstance(saved_config, dict):
+        saved_config = {}
+
+    saved_environment_config = saved_config.get("environment", {})
+    if not isinstance(saved_environment_config, dict):
+        saved_environment_config = {}
+
+    def saved_value(name: str, default):
+        return saved_config.get(
+            name,
+            saved_environment_config.get(name, default),
+        )
+
+    include_goal_features = (
+        args.include_goal_features
+        if args.include_goal_features is not None
+        else saved_value("include_goal_features", False)
+    )
+    progress_reward_scale = (
+        args.progress_reward_scale
+        if args.progress_reward_scale is not None
+        else saved_value("progress_reward_scale", 0.0)
+    )
+    progress_shaping_gamma = (
+        args.gamma
+        if args.gamma is not None
+        else saved_value("gamma", 0.99)
+    )
+    max_steps = (
+        args.max_steps
+        if args.max_steps is not None
+        else saved_value("max_steps", 200)
+    )
+    reservation_timeout = (
+        args.reservation_timeout
+        if args.reservation_timeout is not None
+        else saved_value("reservation_timeout", 25)
+    )
+
+    saved_network_config = saved_config.get("network", {})
+    if not isinstance(saved_network_config, dict):
+        saved_network_config = {}
+    hidden_dim = (
+        args.hidden_dim
+        if args.hidden_dim is not None
+        else saved_config.get(
+            "hidden_dim",
+            saved_network_config.get("hidden_dim", 128),
+        )
+    )
+
     env = WarehouseEnv(
         grid_size=15,
         num_agents=4,
-        max_steps=args.max_steps,
-        reservation_timeout=args.reservation_timeout,
+        max_steps=max_steps,
+        reservation_timeout=reservation_timeout,
+        include_goal_features=include_goal_features,
+        progress_reward_scale=progress_reward_scale,
+        progress_shaping_gamma=progress_shaping_gamma,
         device=device,
     )
 
@@ -608,7 +692,7 @@ def main() -> None:
     actor = SharedActor(
         obs_dim=obs_dim,
         num_actions=num_actions,
-        hidden_dims=(args.hidden_dim, args.hidden_dim),
+        hidden_dims=(hidden_dim, hidden_dim),
     ).to(device)
 
     checkpoint = load_checkpoint(
@@ -624,6 +708,12 @@ def main() -> None:
     print(f"Checkpoint: {args.checkpoint}")
     print(f"Checkpoint update: {checkpoint.get('update', 'N/A')}")
     print(f"Seed: {args.seed}")
+    print(f"Observation dimension: {obs_dim}")
+    print(f"Goal features: {include_goal_features}")
+    print(f"Progress reward scale: {progress_reward_scale}")
+    print(f"Progress shaping gamma: {progress_shaping_gamma}")
+    print(f"Max steps: {max_steps}")
+    print(f"Reservation timeout: {reservation_timeout}")
 
     inspect_episode(
         env=env,
