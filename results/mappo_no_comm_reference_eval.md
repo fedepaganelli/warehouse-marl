@@ -37,8 +37,8 @@
 | Total unproductive / episode | 280.148 ± 2.370 |
 | Episode length | 200.0 ± 0.0 steps |
 
-## Per-seed files
+## Per-seed data
 
-Full evaluator output is saved in `logs/evaluate_no_comm_shaped_reference_seed{123,124,125,126,127}.txt` and the corresponding `_stochastic_` files.
+Per-seed aggregate metrics for both policy modes are preserved in `mappo_no_comm_reference_eval.csv`. Raw evaluator and trajectory logs were removed during repository cleanup.
 
 The original unshaped checkpoint remains in `checkpoints/mappo_no_comm/mappo_update_0200.pt`.
