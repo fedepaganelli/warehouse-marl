@@ -1,0 +1,6 @@
+seed,episodes,completed_episodes,completion_rate_pct,episodes_ending_incomplete,terminated_incomplete_episodes,standard_deliveries_per_episode,heavy_deliveries_per_episode,total_deliveries_per_episode,episode_length,blocked_moves_per_episode,ineffective_interactions_per_episode,reservation_timeouts_per_episode,max_blocked_streak,max_ineffective_interact_streak,episodes_with_stuck_streak,resource_0_delivered_episodes,resource_0_undelivered_episodes,resource_1_delivered_episodes,resource_1_undelivered_episodes,resource_2_delivered_episodes,resource_2_undelivered_episodes,resource_3_delivered_episodes,resource_3_undelivered_episodes
+123,50,50,100.0,0,0,2.0,2.0,4.0,49.08,0.0,0.0,0.0,0.0,0.0,0.0,50,0,50,0,50,0,50,0
+124,50,50,100.0,0,0,2.0,2.0,4.0,48.56,0.0,0.0,0.0,0.0,0.0,0.0,50,0,50,0,50,0,50,0
+125,50,50,100.0,0,0,2.0,2.0,4.0,49.18,0.0,0.0,0.0,0.0,0.0,0.0,50,0,50,0,50,0,50,0
+126,50,50,100.0,0,0,2.0,2.0,4.0,48.86,0.0,0.0,0.0,0.0,0.0,0.0,50,0,50,0,50,0,50,0
+127,50,50,100.0,0,0,2.0,2.0,4.0,48.74,0.0,0.0,0.0,0.0,0.0,0.0,50,0,50,0,50,0,50,0
