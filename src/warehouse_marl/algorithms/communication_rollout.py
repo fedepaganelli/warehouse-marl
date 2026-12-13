@@ -91,10 +91,25 @@ def collect_communication_rollout(
         episode_length += 1
 
         if bool(done.any().item()):
+            resource_status = next_td.get("resource_status")
+            resource_types = next_td.get("resource_types")
+            standard_deliveries = int(
+                ((resource_status == env.DELIVERED) & (resource_types == env.STANDARD))
+                .sum()
+                .item()
+            )
+            heavy_deliveries = int(
+                ((resource_status == env.DELIVERED) & (resource_types == env.HEAVY))
+                .sum()
+                .item()
+            )
             completed.append({
                 "return": episode_return,
                 "length": float(episode_length),
                 "completed": 1.0 if bool(terminated.any().item()) else 0.0,
+                "standard_deliveries": float(standard_deliveries),
+                "heavy_deliveries": float(heavy_deliveries),
+                "total_deliveries": float(standard_deliveries + heavy_deliveries),
             })
             episode_return = 0.0
             episode_length = 0

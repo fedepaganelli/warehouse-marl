@@ -206,6 +206,19 @@ def main() -> None:
             raise ValueError("Invalid episode_length in checkpoint.")
         print(f"Resuming communication MAPPO at update {start_update}.")
     else:
+        if checkpoint_dir.exists() and any(checkpoint_dir.iterdir()):
+            raise FileExistsError(
+                f"Refusing to overwrite existing run artifacts in {checkpoint_dir}. "
+                "Choose a fresh --checkpoint-dir."
+            )
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        config_snapshot = checkpoint_dir / "training_config.yaml"
+        try:
+            import yaml
+        except ImportError as exc:
+            raise ImportError("PyYAML is required to preserve the run configuration.") from exc
+        with config_snapshot.open("x", encoding="utf-8") as file:
+            yaml.safe_dump(config, file, sort_keys=False)
         current_td = env.reset()
         channel.reset()
 
@@ -245,8 +258,13 @@ def main() -> None:
         metrics = mappo.update(rollout)
 
         if update % save_interval == 0 or update == total_updates:
+            checkpoint_path = checkpoint_dir / f"communication_update_{update:04d}.pt"
+            if checkpoint_path.exists():
+                raise FileExistsError(
+                    f"Refusing to overwrite existing checkpoint: {checkpoint_path}"
+                )
             save_communication_checkpoint(
-                checkpoint_dir / f"communication_update_{update:04d}.pt",
+                checkpoint_path,
                 actor=actor,
                 critic=critic,
                 mappo=mappo,
@@ -265,10 +283,13 @@ def main() -> None:
             mean_return = float(np.mean([item["return"] for item in window])) if window else float("nan")
             mean_length = float(np.mean([item["length"] for item in window])) if window else float("nan")
             success = 100 * float(np.mean([item["completed"] for item in window])) if window else float("nan")
+            standard_deliveries = float(np.mean([item["standard_deliveries"] for item in window])) if window else float("nan")
+            heavy_deliveries = float(np.mean([item["heavy_deliveries"] for item in window])) if window else float("nan")
             frequencies = (symbol_counts.float() / symbol_counts.sum().clamp_min(1)).cpu().tolist()
             print(
                 f"Update {update}/{total_updates} | EpRet={mean_return:.3f} "
-                f"EpLen={mean_length:.1f} Success={success:.1f}% | "
+                f"EpLen={mean_length:.1f} Success={success:.1f}% "
+                f"StdDel={standard_deliveries:.3f} HeavyDel={heavy_deliveries:.3f} | "
                 f"actor={metrics['loss/actor']:.4f} critic={metrics['loss/critic']:.4f} "
                 f"KL={metrics['metrics/approx_kl']:.5f} clip={metrics['metrics/clip_fraction']:.3f} "
                 f"H_action={metrics['entropy/action']:.4f} "
