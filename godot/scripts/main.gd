@@ -333,8 +333,8 @@ func _update_hud(state: Dictionary) -> void:
 	var mission_status := "RUNNING"
 	if bool(state.get("mission_completed", false)):
 		mission_status = "COMPLETED"
-	elif bool(state.get("truncated", false)):
-		mission_status = "TRUNCATED"
+	elif bool(state.get("done", false)):
+		mission_status = "TIME LIMIT"
 	_episode_label.text = "Episode %d · Step %d / %d\nReturn %+.3f · Last reward %+.3f\nMission: %s" % [
 		int(state.get("episode_id", 0)),
 		int(state.get("step", 0)),

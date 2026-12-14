@@ -2,7 +2,7 @@
 
 - Checkpoint: `checkpoints/reference/mappo_no_comm_shaped_update_0400.pt` (update 400)
 - SHA-256: `e860dcfeb5e46a6d799d320cfbbd44cea2be8742b1294bb173406a3df1eb7ba0`
-- Observation: 60-dimensional; goal features disabled
+- Observation: original 60-dimensional local observation
 - Reward shaping: scale 0.1, gamma 0.99
 - MAPPO: shared Actor, centralized Critic; communication disabled
 - Evaluation: 50 episodes per seed; seeds 123, 124, 125, 126, 127

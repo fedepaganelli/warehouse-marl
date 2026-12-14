@@ -2,7 +2,7 @@
 
 ## Controller
 
-The deterministic controller reads the complete environment TensorDict and returns one of the existing six actions for each robot. It does not use a neural network, learned communication, or direct state mutation. The Python WarehouseEnv remains the only simulator.
+The deterministic controller reads the complete environment TensorDict and returns one of the existing six actions for each robot. It does not use a neural network or directly mutate environment state. The Python WarehouseEnv remains the only simulator.
 
 Standard resources are assigned to one free robot. Heavy resources are assigned an owner and a distinct supporter. For a new heavy task, the owner waits on the resource cell until the supporter reaches an adjacent cell; both then interact on the same step. Existing valid reservations retain their owner and supporter where possible. Carriers always prioritize delivery to the station.
 
@@ -13,7 +13,7 @@ Routes use BFS over the obstacle map supplied by the environment. Movement plann
 - Seeds: 123, 124, 125, 126, 127
 - Episodes per seed: 50 (250 total)
 - Warehouse: 15×15, four robots, 200-step horizon
-- Environment settings match the reference: reservation timeout 25, 60-dimensional local observation, goal features disabled, shaping scale 0.1 and gamma 0.99.
+- Environment settings match the reference: reservation timeout 25, original 60-dimensional local observation, shaping scale 0.1 and gamma 0.99.
 - Returns are omitted; metrics count task outcomes and action events directly rather than comparing reward trajectories.
 - Metrics are reported as the mean of per-seed aggregates ± sample standard deviation across seeds.
 

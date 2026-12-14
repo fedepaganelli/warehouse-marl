@@ -83,12 +83,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--reservation-timeout", type=int, default=25)
     parser.add_argument("--hidden-dim", type=int, default=128)
     parser.add_argument(
-        "--include-goal-features",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Override whether local observations include goal features.",
-    )
-    parser.add_argument(
         "--progress-reward-scale",
         type=float,
         default=None,
@@ -99,6 +93,12 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=None,
         help="Override the potential-based shaping discount.",
+    )
+    parser.add_argument(
+        "--progress-potential-mode",
+        choices=("current", "task_aware"),
+        default=None,
+        help="Override the PBRS potential stored in the checkpoint configuration.",
     )
 
     parser.add_argument(
@@ -745,9 +745,6 @@ def evaluate_episode(
     agent_static_blocks = [0] * env.num_agents
     agent_robot_conflicts = [0] * env.num_agents
 
-    is_terminated = False
-    is_truncated = False
-
     while True:
         before = _extract_env_snapshot(current_td)
 
@@ -829,8 +826,6 @@ def evaluate_episode(
         # Reward and termination.
         reward_t = next_td.get("reward")
         done_t = next_td.get("done")
-        terminated_t = next_td.get("terminated")
-        truncated_t = next_td.get("truncated")
 
         step_team_reward = float(
             extract_team_reward(reward_t).item()
@@ -840,9 +835,6 @@ def evaluate_episode(
         ep_steps += 1
 
         is_done = bool(done_t.any().item())
-        is_terminated = bool(terminated_t.any().item())
-        is_truncated = bool(truncated_t.any().item())
-
         if is_done:
             break
 
@@ -855,8 +847,10 @@ def evaluate_episode(
     result = {
         "return": ep_return,
         "length": float(ep_steps),
-        "completed": 1.0 if is_terminated else 0.0,
-        "truncated": 1.0 if is_truncated else 0.0,
+        "completed": 1.0 if env._mission_completed else 0.0,
+        # Keep timeout diagnostics distinct from the environment's terminal
+        # flag: the 200-step horizon is terminal for this finite task.
+        "horizon_reached": 1.0 if (not env._mission_completed and ep_steps >= env.max_steps) else 0.0,
         **{
             key: float(value)
             for key, value in totals.items()
@@ -915,8 +909,8 @@ def summarize_results(
             np.mean([episode["completed"] for episode in episodes])
             * 100.0
         ),
-        "truncation_rate_pct": float(
-            np.mean([episode["truncated"] for episode in episodes])
+        "horizon_end_rate_pct": float(
+            np.mean([episode["horizon_reached"] for episode in episodes])
             * 100.0
         ),
         "mean_length": float(
@@ -928,7 +922,7 @@ def summarize_results(
         "return",
         "length",
         "completed",
-        "truncated",
+        "horizon_reached",
     }
 
     metric_keys = [
@@ -981,8 +975,8 @@ def print_summary(
         f"{summary['completion_rate_pct']:7.1f}%"
     )
     print(
-        f"Truncation Rate:             "
-        f"{summary['truncation_rate_pct']:7.1f}%"
+        f"Incomplete Horizon End Rate: "
+        f"{summary['horizon_end_rate_pct']:7.1f}%"
     )
     print(
         f"Mean Episode Length:         "
@@ -1089,15 +1083,15 @@ def main() -> None:
     if not isinstance(saved_config, dict):
         saved_config = {}
 
-    include_goal_features = (
-        args.include_goal_features
-        if args.include_goal_features is not None
-        else saved_config.get("include_goal_features", False)
-    )
     progress_reward_scale = (
         args.progress_reward_scale
         if args.progress_reward_scale is not None
         else saved_config.get("progress_reward_scale", 0.0)
+    )
+    progress_potential_mode = (
+        args.progress_potential_mode
+        if args.progress_potential_mode is not None
+        else saved_config.get("progress_potential_mode", "current")
     )
     progress_shaping_gamma = (
         args.gamma
@@ -1107,9 +1101,9 @@ def main() -> None:
 
     print(
         "Evaluation configuration | "
-        f"Goal features: {include_goal_features} | "
         f"Reward shaping: {progress_reward_scale} | "
-        f"Shaping gamma: {progress_shaping_gamma}"
+        f"Shaping gamma: {progress_shaping_gamma} | "
+        f"Potential: {progress_potential_mode}"
     )
 
     env = WarehouseEnv(
@@ -1117,9 +1111,9 @@ def main() -> None:
         num_agents=args.num_agents,
         max_steps=args.max_steps,
         reservation_timeout=args.reservation_timeout,
-        include_goal_features=include_goal_features,
         progress_reward_scale=progress_reward_scale,
         progress_shaping_gamma=progress_shaping_gamma,
+        progress_potential_mode=progress_potential_mode,
         device=device,
     )
 

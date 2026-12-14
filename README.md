@@ -1,31 +1,28 @@
 # Warehouse MARL
 
-Warehouse MARL is a cooperative multi-agent reinforcement-learning project. Four robots navigate a 15 × 15 warehouse, collect standard and heavy resources, cooperate on heavy-resource pickups, and deliver resources to a central station. The project aims to demonstrate cooperative behaviour and, in the next development phase, study how inter-agent communication can help the robots coordinate.
+Warehouse MARL is a cooperative multi-agent reinforcement-learning application. Four robots learn to collect and deliver two standard and two heavy resources in a 15×15 warehouse. Heavy pickup requires an owner at the resource and a distinct adjacent supporter; both must interact together. The project focuses on learning cooperative behavior with MAPPO and Potential-Based Reward Shaping (PBRS), without explicit inter-agent communication.
 
-## Environment and algorithm
+## Environment and learning architecture
 
-The Python `WarehouseEnv` is authoritative for movement, collisions, reservations, cooperation, rewards, and episode progression. The current policy uses MAPPO with a shared Actor and a centralized Critic (centralized training with decentralized execution, CTDE). At execution time, each robot's Actor receives only its own 60-dimensional local observation. The current reference has no explicit communication. It uses shared team rewards and potential-based navigation reward shaping (scale 0.1, gamma 0.99); goal features are disabled.
+Python's `WarehouseEnv` is the authoritative simulator for movement, collisions, reservations, resource handling, rewards and the 200-step task horizon. Each robot receives its own 60-dimensional local observation. MAPPO uses one shared Actor for decentralized decisions and a centralized Critic during training (CTDE). All robots receive the same team reward.
 
-The Godot 4 project is a visualization client. It connects to the Python WebSocket server and renders the state supplied by the environment; it does not simulate the warehouse or choose robot actions.
+The original task reward is −0.01 per step, +1 for a standard pickup, +2 for a cooperative heavy pickup, +5/+8 for standard/heavy delivery, and +10 when all resources have been delivered. PBRS adds
 
-## No-communication reference
+```text
+F(s, s') = beta * (gamma * Phi(s') - Phi(s))
+r' = r + F
+```
 
-The frozen reference checkpoint is [`checkpoints/reference/mappo_no_comm_shaped_update_0400.pt`](checkpoints/reference/mappo_no_comm_shaped_update_0400.pt), at update 400. Its SHA-256 is `e860dcfeb5e46a6d799d320cfbbd44cea2be8742b1294bb173406a3df1eb7ba0`.
+The environment supports two potentials:
 
-It was evaluated over five seeds (123–127), with 50 episodes per seed in deterministic and stochastic modes. Results below are means across the five seed-level metrics; full results are in [`results/mappo_no_comm_reference_eval.md`](results/mappo_no_comm_reference_eval.md) and [`results/mappo_no_comm_reference_eval.csv`](results/mappo_no_comm_reference_eval.csv).
+- `current`: the existing global mean-distance potential, retained as a comparison baseline.
+- `task_aware`: a resource-state cost for available, reserved, carried and delivered resources, including owner/supporter positions for heavy resources.
 
-| Metric per episode | Deterministic | Stochastic |
-| --- | ---: | ---: |
-| Mission completion | 0% | 0% |
-| Standard deliveries | 0.684 | 0.880 |
-| Heavy deliveries | 0.768 | 0.988 |
-| Episode return | 13.520 | 17.031 |
+The two shaped configurations use `beta=0.1`, `gamma=0.99` and identical MAPPO settings. The 200-step horizon is treated as terminal: terminal potential and GAE bootstrap are zero at either mission completion or the task horizon. Consequently, new runs are not directly comparable in episode return or timeout bootstrapping with historical checkpoints trained under the previous timeout semantics. Historical files and results remain unchanged.
 
-The robots show **partial cooperation and task progress**, including heavy-resource deliveries, but they do **not** complete the full mission: no evaluated episode delivered every resource within the 200-step limit. Partial deliveries must not be interpreted as full mission completion.
+## Install and test
 
-## Setup and tests
-
-Use Python 3.11 or newer. From the repository root:
+Use Python 3.11 or newer from the repository root:
 
 ```bash
 python -m pip install -e .
@@ -33,9 +30,26 @@ python -m pip install pytest
 python -m pytest -v
 ```
 
-## Evaluate the reference
+## Train
 
-Run either deterministic or stochastic evaluation:
+The default configuration is the unshaped reward baseline:
+
+```bash
+python scripts/train.py --config configs/mappo.yaml
+```
+
+Train with the existing potential or the task-aware potential in separate checkpoint directories:
+
+```bash
+python scripts/train.py --config configs/mappo_shaped_current.yaml
+python scripts/train.py --config configs/mappo_shaped_task_aware.yaml
+```
+
+Both shaped configurations use fresh weights by default. For reproducible comparisons, set distinct training seeds per run and keep the budget and evaluation protocol matched. Never select a final model solely from a small screening sample.
+
+## Evaluate a MAPPO checkpoint
+
+For example, evaluate the preserved update-400 shaped reference:
 
 ```bash
 python scripts/evaluate.py \
@@ -43,11 +57,17 @@ python scripts/evaluate.py \
   --episodes 50 --seed 123
 ```
 
-Add `--stochastic` to sample actions from the policy. To reproduce the documented multi-seed evaluation, run each mode for seeds 123, 124, 125, 126, and 127.
+Add `--stochastic` to sample from the Actor. The evaluator reads the potential mode and reward settings saved in new checkpoints. The preserved reference predates selectable potential modes and therefore defaults to `current`.
 
-## Godot visualization
+## Historical references
 
-Start the Python server first:
+The preserved update-400 MAPPO checkpoint was evaluated on seeds 123–127, with 50 episodes per seed in deterministic and stochastic modes. Mission completion was 0% in both modes, but the agents delivered some standard and heavy resources. This is partial task progress, not full mission completion. The historical report is [`results/mappo_no_comm_reference_eval.md`](results/mappo_no_comm_reference_eval.md); its checkpoint and results were not changed by this refactor.
+
+The centralized heuristic completed 250/250 missions in its evaluation. It has privileged global-state access and is a feasibility reference, not a decentralized learned policy. See [`results/heuristic_baseline_eval.md`](results/heuristic_baseline_eval.md).
+
+## Godot 4 visualization
+
+Godot is a visualization client; Python continues to own simulation and policy decisions. Start the WebSocket server first:
 
 ```bash
 python scripts/serve_visualization.py \
@@ -55,14 +75,10 @@ python scripts/serve_visualization.py \
   --seed 123
 ```
 
-Then open `godot/` in Godot 4 and run `scenes/main.tscn`. Alternatively, launch it from the repository root with:
+Then open `godot/` in Godot 4 and run `scenes/main.tscn`, or launch it with:
 
 ```bash
 godot --path godot
 ```
 
-The client connects to `ws://127.0.0.1:8765`. See [`godot/README.md`](godot/README.md) for visualization controls and details.
-
-## Next phase
-
-The next development phase will add inter-agent communication and compare the resulting system against this frozen no-communication reference. Communication is not implemented in the current system.
+The Godot client sends only step/reset controls and renders the state returned by Python. See [`godot/README.md`](godot/README.md) for controls and details.

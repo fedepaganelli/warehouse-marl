@@ -96,13 +96,6 @@ def parse_args() -> argparse.Namespace:
     )
 
     parser.add_argument(
-        "--include-goal-features",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Override whether the local observation includes goal features.",
-    )
-
-    parser.add_argument(
         "--progress-reward-scale",
         type=float,
         default=None,
@@ -114,6 +107,12 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=None,
         help="Override the potential-based shaping discount.",
+    )
+    parser.add_argument(
+        "--progress-potential-mode",
+        choices=("current", "task_aware"),
+        default=None,
+        help="Override the PBRS potential stored in the checkpoint configuration.",
     )
 
     parser.add_argument(
@@ -494,13 +493,6 @@ def inspect_episode(
         episode_return += reward_value
 
         done = bool(next_td.get("done").any().item())
-        terminated = bool(
-            next_td.get("terminated").any().item()
-        )
-        truncated_step = bool(
-            next_td.get("truncated").any().item()
-        )
-
         events = describe_resource_events(
             env=env,
             before=before,
@@ -546,14 +538,14 @@ def inspect_episode(
             print_grid(env, next_td, f"STEP {step} - RESOURCE EVENT")
 
         if done:
-            completed = terminated
-            truncated = truncated_step
+            completed = bool(env._mission_completed)
+            truncated = bool(not completed and step >= env.max_steps)
 
             print()
             print("=" * 90)
             print("EPISODE FINISHED")
-            print(f"Termination: {completed}")
-            print(f"Truncation:  {truncated}")
+            print(f"Mission completed: {completed}")
+            print(f"Horizon reached:   {truncated}")
             print(f"Steps:       {step}")
             print(f"Return:      {episode_return:.3f}")
             print("=" * 90)
@@ -635,15 +627,15 @@ def main() -> None:
             saved_environment_config.get(name, default),
         )
 
-    include_goal_features = (
-        args.include_goal_features
-        if args.include_goal_features is not None
-        else saved_value("include_goal_features", False)
-    )
     progress_reward_scale = (
         args.progress_reward_scale
         if args.progress_reward_scale is not None
         else saved_value("progress_reward_scale", 0.0)
+    )
+    progress_potential_mode = (
+        args.progress_potential_mode
+        if args.progress_potential_mode is not None
+        else saved_value("progress_potential_mode", "current")
     )
     progress_shaping_gamma = (
         args.gamma
@@ -678,9 +670,9 @@ def main() -> None:
         num_agents=4,
         max_steps=max_steps,
         reservation_timeout=reservation_timeout,
-        include_goal_features=include_goal_features,
         progress_reward_scale=progress_reward_scale,
         progress_shaping_gamma=progress_shaping_gamma,
+        progress_potential_mode=progress_potential_mode,
         device=device,
     )
 
@@ -709,9 +701,9 @@ def main() -> None:
     print(f"Checkpoint update: {checkpoint.get('update', 'N/A')}")
     print(f"Seed: {args.seed}")
     print(f"Observation dimension: {obs_dim}")
-    print(f"Goal features: {include_goal_features}")
     print(f"Progress reward scale: {progress_reward_scale}")
     print(f"Progress shaping gamma: {progress_shaping_gamma}")
+    print(f"Progress potential mode: {progress_potential_mode}")
     print(f"Max steps: {max_steps}")
     print(f"Reservation timeout: {reservation_timeout}")
 

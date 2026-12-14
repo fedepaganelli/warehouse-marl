@@ -31,6 +31,7 @@ def compute_gae(
     gae_lambda: float = 0.95,
     terminated: torch.Tensor | None = None,
     truncated: torch.Tensor | None = None,
+    truncated_is_terminal: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Compute Generalized Advantage Estimation using the actual
@@ -38,9 +39,10 @@ def compute_gae(
 
     All input tensors must have shape (T,).
 
-    A true termination disables value bootstrapping.
-    A truncation preserves bootstrapping but stops GAE propagation
-    across the episode boundary.
+    A true termination disables value bootstrapping. By default an external
+    truncation preserves bootstrapping but stops GAE propagation across the
+    episode boundary. Set ``truncated_is_terminal=True`` when the time limit
+    is the task's actual finite horizon.
     """
     if team_rewards.ndim != 1:
         raise ValueError(
@@ -90,11 +92,19 @@ def compute_gae(
             truncated_bool = truncated.to(
                 device=device, dtype=torch.bool
             )
-            term_bool = done_bool & ~truncated_bool
+            term_bool = (
+                done_bool
+                if truncated_is_terminal
+                else done_bool & ~truncated_bool
+            )
     else:
         term_bool = terminated.to(
             device=device, dtype=torch.bool
         )
+        if truncated is not None and truncated_is_terminal:
+            term_bool = term_bool | truncated.to(
+                device=device, dtype=torch.bool
+            )
 
     advantages = torch.zeros_like(rewards)
     last_gae = torch.zeros((), dtype=torch.float32, device=device)

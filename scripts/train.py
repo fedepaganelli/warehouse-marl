@@ -66,14 +66,14 @@ def parse_args() -> argparse.Namespace:
 
     parser = argparse.ArgumentParser(
         parents=[pre_parser],
-        description="Train baseline MAPPO (no communication) on WarehouseEnv.",
+        description="Train shared-actor MAPPO on WarehouseEnv.",
     )
     parser.add_argument("--seed", type=int, default=exp_cfg.get("seed", 42))
     parser.add_argument("--device", type=str, default=exp_cfg.get("device", "cpu"))
     parser.add_argument(
         "--checkpoint-dir",
         type=str,
-        default=exp_cfg.get("checkpoint_dir", "checkpoints/mappo_no_comm"),
+        default=exp_cfg.get("checkpoint_dir", "checkpoints/mappo"),
     )
     parser.add_argument(
         "--save-interval",
@@ -103,15 +103,14 @@ def parse_args() -> argparse.Namespace:
         "--progress-reward-scale",
         type=float,
         default=env_cfg.get("progress_reward_scale", 0.0),
-        help="Scale for obstacle-aware potential-based navigation shaping.",
+        help="Scale beta for potential-based reward shaping.",
     )
     parser.add_argument(
-        "--include-goal-features",
-        action=argparse.BooleanOptionalAction,
-        default=env_cfg.get("include_goal_features", False),
-        help="Include goal-guidance features in local observations.",
+        "--progress-potential-mode",
+        choices=("current", "task_aware"),
+        default=env_cfg.get("progress_potential_mode", "current"),
+        help="Select the global legacy or task-aware PBRS potential.",
     )
-
     parser.add_argument("--hidden-dim", type=int, default=net_cfg.get("hidden_dim", 128))
     parser.add_argument(
         "--total-updates",
@@ -241,7 +240,8 @@ def collect_rollout(
                 {
                     "return": episode_return,
                     "length": float(episode_length),
-                    "completed": 1.0 if is_terminated else 0.0,
+                    # A horizon terminal ends the task without completing it.
+                    "completed": 1.0 if env._mission_completed else 0.0,
                 }
             )
 
@@ -293,9 +293,9 @@ def main() -> None:
         num_agents=args.num_agents,
         max_steps=args.max_steps,
         reservation_timeout=args.reservation_timeout,
-        include_goal_features=args.include_goal_features,
         progress_reward_scale=args.progress_reward_scale,
         progress_shaping_gamma=args.gamma,
+        progress_potential_mode=args.progress_potential_mode,
         device=device,
     )
     set_global_seeds(args.seed, env)

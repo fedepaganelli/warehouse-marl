@@ -143,6 +143,7 @@ class MAPPO:
             gae_lambda=self.gae_lambda,
             terminated=terminated,
             truncated=truncated,
+            truncated_is_terminal=True,
         )
 
         rollout.set("advantage", advantages)

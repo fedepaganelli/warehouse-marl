@@ -62,7 +62,7 @@ def test_episode_statistics_persist_across_rollouts():
     assert finished_1 == []
     assert episode_length == 1
 
-    # Second rollout: the episode reaches max_steps and is truncated.
+    # Second rollout: the finite task horizon is terminal, but incomplete.
     (
         rollout_2,
         current_td,
@@ -308,3 +308,13 @@ def test_checkpoint_rejects_negative_episode_length(tmp_path):
             current_td=current_td,
             episode_length=-1,
         )
+
+
+def test_environment_rejects_legacy_resume_without_terminal_horizon_semantics():
+    env = WarehouseEnv()
+    env.reset()
+    state = env.state_dict()
+    state.pop("horizon_is_terminal")
+
+    with pytest.raises(ValueError, match="horizon_is_terminal"):
+        env.load_state_dict(state)

@@ -110,7 +110,7 @@ def evaluate_episode(
     longest_blocked_streak = 0
     longest_ineffective_streak = 0
     terminated = False
-    truncated = False
+    horizon_reached = False
     steps = 0
 
     for _ in range(env.max_steps):
@@ -168,7 +168,9 @@ def evaluate_episode(
 
         steps += 1
         terminated = bool(next_td.get("terminated").any().item())
-        truncated = bool(next_td.get("truncated").any().item())
+        horizon_reached = bool(
+            not env._mission_completed and steps >= env.max_steps
+        )
         if bool(next_td.get("done").any().item()):
             break
         current_td = _build_next_eval_td(
@@ -205,7 +207,7 @@ def evaluate_episode(
         "episode": episode_index,
         "completed": int(mission_completed),
         "terminated": int(terminated),
-        "truncated": int(truncated),
+        "horizon_reached": int(horizon_reached),
         "length": steps,
         "standard_deliveries": standard_deliveries,
         "heavy_deliveries": heavy_deliveries,
@@ -234,7 +236,6 @@ def evaluate_seed(seed: int, episodes: int, max_steps: int) -> list[dict[str, An
         num_agents=4,
         max_steps=max_steps,
         reservation_timeout=25,
-        include_goal_features=False,
         progress_reward_scale=0.1,
         progress_shaping_gamma=0.99,
         device="cpu",
@@ -370,7 +371,7 @@ def write_report(
         "",
         "The deterministic controller reads the complete environment TensorDict "
         "and returns one of the existing six actions for each robot. It does "
-        "not use a neural network, learned communication, or direct state "
+        "not use a neural network or direct state "
         "mutation. The Python WarehouseEnv remains the only simulator.",
         "",
         "Standard resources are assigned to one free robot. Heavy resources "
@@ -392,7 +393,7 @@ def write_report(
         f"- Episodes per seed: {episodes_per_seed} ({total_episodes} total)",
         f"- Warehouse: 15×15, four robots, {max_steps}-step horizon",
         "- Environment settings match the reference: reservation timeout 25, "
-        "60-dimensional local observation, goal features disabled, shaping "
+        "60-dimensional local observation, shaping "
         "scale 0.1 and gamma 0.99.",
         "- Returns are omitted; metrics count task outcomes and action events "
         "directly rather than comparing reward trajectories.",

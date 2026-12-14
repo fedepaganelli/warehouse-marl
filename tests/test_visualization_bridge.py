@@ -72,11 +72,12 @@ def test_reset_clears_step_actions_and_episode_return_and_uses_next_seed():
     assert all(robot["last_action"] is None for robot in state["robots"])
 
 
-def test_step_after_truncation_is_rejected():
+def test_step_after_terminal_horizon_is_rejected():
     runner = make_runner(max_steps=1)
     final_state = runner.step()
 
-    assert final_state["truncated"] is True
+    assert final_state["terminated"] is True
+    assert final_state["truncated"] is False
     assert final_state["done"] is True
     with pytest.raises(RuntimeError, match="reset before stepping"):
         runner.step()

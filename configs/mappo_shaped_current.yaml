@@ -1,8 +1,8 @@
 experiment:
-  name: mappo_no_comm_shaped
+  name: mappo_shaped_current
   seed: 42
   device: cpu
-  checkpoint_dir: checkpoints/mappo_no_comm_shaped
+  checkpoint_dir: checkpoints/mappo_shaped_current
   save_interval: 50
   log_interval: 10
 
@@ -11,8 +11,8 @@ environment:
   num_agents: 4
   max_steps: 200
   reservation_timeout: 25
-  include_goal_features: false
   progress_reward_scale: 0.1
+  progress_potential_mode: current
 
 network:
   hidden_dim: 128

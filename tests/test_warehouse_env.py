@@ -72,17 +72,6 @@ def test_specs_and_dimensions():
     assert env.observation_spec["collab_status"].n == 3
 
 
-def test_goal_features_are_opt_in():
-    env = WarehouseEnv()
-    assert env.include_goal_features is False
-    assert env.local_obs_dim == 60
-    assert env.reset().get("observation").shape == (4, 60)
-
-    goal_env = WarehouseEnv(include_goal_features=True)
-    assert goal_env.local_obs_dim == 64
-    assert goal_env.reset().get("observation").shape == (4, 64)
-
-
 def test_reward_shaping_is_disabled_by_default():
     env = WarehouseEnv()
     env.reset()
@@ -226,6 +215,53 @@ def test_standard_resource_single_step_pickup_and_delivery():
     assert int(td.get("resource_status")[0].item()) == WarehouseEnv.DELIVERED
     assert int(td.get("resource_carrier")[0].item()) == -1
     assert int(td.get("carrying")[0].item()) == -1
+
+
+@pytest.mark.parametrize("potential_mode", ["current", "task_aware"])
+def test_full_mission_completion_bonus_and_terminal_pbrs(potential_mode: str):
+    beta = 0.1
+    env = WarehouseEnv(
+        max_steps=20,
+        progress_reward_scale=beta,
+        progress_potential_mode=potential_mode,
+    )
+    env.reset()
+
+    # Construct a final standard delivery; the other mission resources are
+    # already delivered.
+    env._resource_status.fill_(env.DELIVERED)
+    env._resource_carrier.fill_(-1)
+    env._resource_owner.fill_(-1)
+    env._resource_supporter.fill_(-1)
+    env._collab_status.fill_(env.COLLAB_NONE)
+    env._reservation_age.zero_()
+    env._carrying.fill_(-1)
+    resource_id = 0
+    env._resource_status[resource_id] = env.CARRIED
+    env._resource_carrier[resource_id] = 0
+    env._carrying[0] = resource_id
+    env._positions[0] = env._delivery_station.clone()
+    env._mission_completed = False
+
+    potential_before = float(env._progress_potential().item())
+    next_td = _step(env, [env.INTERACT, env.NOOP, env.NOOP, env.NOOP])
+
+    assert env._mission_completed is True
+    assert int(next_td.get("resource_status")[resource_id].item()) == env.DELIVERED
+    assert bool(next_td.get("terminated").item())
+    assert not bool(next_td.get("truncated").item())
+    assert bool(next_td.get("done").item())
+    assert float(env._progress_potential().item()) == 0.0
+    expected_reward = -0.01 + 5.0 + 10.0 - beta * potential_before
+    torch.testing.assert_close(
+        next_td.get("reward"),
+        torch.full((env.num_agents, 1), expected_reward),
+    )
+
+    # Even if stepped again directly, the completion bonus is not repeated.
+    repeated_td = _step(env, [env.NOOP] * env.num_agents)
+    assert bool(repeated_td.get("terminated").item())
+    assert float(repeated_td.get("reward")[0, 0].item()) == pytest.approx(-0.01)
 
 
 def test_heavy_resource_reservation_and_cooperative_pickup():
@@ -651,7 +687,7 @@ def test_owner_interactions_do_not_reset_reservation_timeout():
     assert int(td.get("reservation_age")[2].item()) == 0
 
 
-def test_truncation_at_max_steps():
+def test_task_horizon_is_terminal_at_max_steps():
     env = WarehouseEnv(max_steps=5)
     env.reset()
 
@@ -659,9 +695,10 @@ def test_truncation_at_max_steps():
         td = _step(env, [WarehouseEnv.NOOP] * 4)
 
         if step_idx < 4:
+            assert not bool(td.get("terminated").item())
             assert not bool(td.get("truncated").item())
             assert not bool(td.get("done").item())
 
-    assert bool(td.get("truncated").item())
-    assert not bool(td.get("terminated").item())
+    assert bool(td.get("terminated").item())
+    assert not bool(td.get("truncated").item())
     assert bool(td.get("done").item())

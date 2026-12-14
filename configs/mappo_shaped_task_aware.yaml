@@ -1,8 +1,8 @@
 experiment:
-  name: mappo_communication
+  name: mappo_shaped_task_aware
   seed: 42
   device: cpu
-  checkpoint_dir: checkpoints/mappo_communication
+  checkpoint_dir: checkpoints/mappo_shaped_task_aware
   save_interval: 50
   log_interval: 10
 
@@ -11,17 +11,11 @@ environment:
   num_agents: 4
   max_steps: 200
   reservation_timeout: 25
-  include_goal_features: false
   progress_reward_scale: 0.1
+  progress_potential_mode: task_aware
 
 network:
   hidden_dim: 128
-
-communication:
-  vocab_size: 8
-  sentinel_id: 8
-  embedding_dim: 8
-  message_delay: 1
 
 mappo:
   total_updates: 400
@@ -34,7 +28,6 @@ mappo:
   gae_lambda: 0.95
   clip_eps: 0.2
   value_coef: 0.5
-  action_entropy_coef: 0.01
-  message_entropy_coef: 0.01
+  entropy_coef: 0.01
   max_grad_norm: 0.5
   normalize_advantages: true

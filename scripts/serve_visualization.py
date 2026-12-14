@@ -62,11 +62,11 @@ def main() -> None:
         "reservation_timeout": _config_value(
             saved_config, "environment", "reservation_timeout", 25
         ),
-        "include_goal_features": _config_value(
-            saved_config, "environment", "include_goal_features", False
-        ),
         "progress_reward_scale": _config_value(
             saved_config, "environment", "progress_reward_scale", 0.0
+        ),
+        "progress_potential_mode": _config_value(
+            saved_config, "environment", "progress_potential_mode", "current"
         ),
         "progress_shaping_gamma": _config_value(
             saved_config, "mappo", "gamma", saved_config.get("gamma", 0.99)
@@ -114,9 +114,9 @@ def main() -> None:
         "Environment: "
         f"grid={env.grid_size}x{env.grid_size}, agents={env.num_agents}, "
         f"max_steps={env.max_steps}, reservation_timeout={env.reservation_timeout}, "
-        f"goal_features={env.include_goal_features}, "
         f"progress_reward_scale={env.progress_reward_scale}, "
-        f"shaping_gamma={env.progress_shaping_gamma}"
+        f"shaping_gamma={env.progress_shaping_gamma}, "
+        f"potential={env.progress_potential_mode}"
     )
     print(f"Observation dimension: {obs_dim}")
     print(f"Policy mode: {mode}")

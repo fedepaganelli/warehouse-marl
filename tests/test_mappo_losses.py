@@ -41,6 +41,22 @@ def test_gae_bootstraps_after_truncation():
     torch.testing.assert_close(returns, torch.tensor([10.0]))
 
 
+def test_gae_does_not_bootstrap_after_intrinsic_horizon_termination():
+    advantages, returns = compute_gae(
+        team_rewards=torch.tensor([1.0]),
+        values=torch.tensor([0.5]),
+        next_values=torch.tensor([10.0]),
+        dones=torch.tensor([True]),
+        terminated=torch.tensor([True]),
+        truncated=torch.tensor([False]),
+        gamma=0.9,
+        gae_lambda=0.95,
+    )
+
+    torch.testing.assert_close(advantages, torch.tensor([0.5]))
+    torch.testing.assert_close(returns, torch.tensor([1.0]))
+
+
 def test_gae_does_not_propagate_across_episode_boundary():
     advantages, _ = compute_gae(
         team_rewards=torch.tensor([0.0, 1.0]),
