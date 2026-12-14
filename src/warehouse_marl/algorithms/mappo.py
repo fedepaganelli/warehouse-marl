@@ -196,6 +196,7 @@ class MAPPO:
                 batch = rollout[indices]
 
                 observations = batch.get("observation")
+                action_masks = batch.get("action_mask")
                 actions = batch.get("action")
 
                 old_log_probs = batch.get(
@@ -213,6 +214,7 @@ class MAPPO:
                 new_log_probs, entropy = self.actor.evaluate_actions(
                     observations,
                     actions,
+                    action_masks,
                 )
 
                 # Centralized critic: receives the global state.

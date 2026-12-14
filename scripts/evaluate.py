@@ -48,6 +48,11 @@ RESOURCE_SNAPSHOT_KEYS = (
     "carrying",
     "resource_positions",
     "resource_types",
+    "event_counts",
+    "productive_interactors",
+    "movement_blocked",
+    "movement_static_blocked",
+    "reward_components",
 )
 
 
@@ -173,10 +178,16 @@ def _build_next_eval_td(
     }
 
     extra_keys = (
+        "action_mask",
         "global_state",
         "obstacle_map",
         *RESOURCE_SNAPSHOT_KEYS,
         "delivery_station",
+        "event_counts",
+        "productive_interactors",
+        "movement_blocked",
+        "movement_static_blocked",
+        "reward_components",
     )
 
     for key in extra_keys:
@@ -256,6 +267,14 @@ def _get_productive_interactors(
     as ineffective, even if the agent was attempting to coordinate.
     """
     productive: set[int] = set()
+
+    exact = after.get("productive_interactors")
+    if isinstance(exact, torch.Tensor):
+        return {
+            int(agent_id)
+            for agent_id, is_productive in enumerate(exact.tolist())
+            if bool(is_productive)
+        }
 
     required_keys = (
         "resource_status",
@@ -355,9 +374,10 @@ def _get_productive_interactors(
             if owner_id < 0:
                 continue
 
-            # The owner must be on the resource cell and interact.
+            # The owner stages on a valid adjacent cell and interacts.
             if (
-                current_positions[owner_id] == (rx, ry)
+                abs(current_positions[owner_id][0] - rx)
+                + abs(current_positions[owner_id][1] - ry) == 1
                 and actions_list[owner_id] == env.INTERACT
             ):
                 productive.add(owner_id)
@@ -389,7 +409,8 @@ def _get_productive_interactors(
             else:
                 # The reservation had no valid supporter, or the
                 # heavy resource was picked up immediately.
-                # The environment selects the lowest eligible ID.
+                # The environment resolves eligible participants using its
+                # current rotating priority.
                 supporter_candidates = []
 
                 for agent_id in range(env.num_agents):
@@ -412,7 +433,7 @@ def _get_productive_interactors(
                         supporter_candidates.append(agent_id)
 
                 if supporter_candidates:
-                    productive.add(min(supporter_candidates))
+                    productive.add(min(supporter_candidates, key=env._priority_key))
 
         # ---------------------------------------------------------
         # 3. HEAVY RESOURCE RESERVATION CREATED
@@ -474,7 +495,24 @@ def _count_resource_events(
         "reservations_expired": 0,
         "supporter_assignments": 0,
         "supporter_replacements": 0,
+        "reservations_completed": 0,
+        "supporter_involved_successful_pickup": 0,
+        "immediate_heavy_pickups": 0,
     }
+
+    exact_counts = after.get("event_counts")
+    if isinstance(exact_counts, torch.Tensor):
+        event_names = env.EVENT_NAMES
+        values = exact_counts.detach().cpu().tolist()
+        aliases = {
+            "reservations_expired": "reservations_expired",
+            "supporter_involved_successful_pickup": "supporter_involved_successful_pickup",
+        }
+        for name, value in zip(event_names, values, strict=True):
+            key = aliases.get(name, name)
+            if key in counters:
+                counters[key] = int(value)
+        return counters
 
     required_keys = (
         "resource_status",
@@ -608,6 +646,33 @@ def _classify_step_actions(
     robot_conflict = [False] * num_agents
     actions_list = actions.tolist()
 
+    exact_blocked = after.get("movement_blocked")
+    exact_static = after.get("movement_static_blocked")
+    if isinstance(exact_blocked, torch.Tensor) and isinstance(exact_static, torch.Tensor):
+        blocked_by_agent = [int(x) for x in exact_blocked.tolist()]
+        static_blocks_by_agent = [int(x) for x in exact_static.tolist()]
+        robot_conflicts_by_agent = [
+            max(0, blocked_by_agent[i] - static_blocks_by_agent[i])
+            for i in range(num_agents)
+        ]
+        productive_agents = _get_productive_interactors(env, before, after, actions)
+        noop_by_agent = [int(action == env.NOOP) for action in actions_list]
+        wasted_interact_by_agent = [
+            int(action == env.INTERACT and i not in productive_agents)
+            for i, action in enumerate(actions_list)
+        ]
+        return {
+            "blocked_moves": sum(blocked_by_agent),
+            "obstacle_or_wall_blocks": sum(static_blocks_by_agent),
+            "robot_collision_agent_steps": sum(robot_conflicts_by_agent),
+            "noop_agent_steps": sum(noop_by_agent),
+            "wasted_interact_agent_steps": sum(wasted_interact_by_agent),
+            "unproductive_agent_steps": sum(blocked_by_agent) + sum(noop_by_agent) + sum(wasted_interact_by_agent),
+            "blocked_by_agent": blocked_by_agent,
+            "static_blocks_by_agent": static_blocks_by_agent,
+            "robot_conflicts_by_agent": robot_conflicts_by_agent,
+        }
+
     # Candidate positions and static obstacles/walls.
     for agent_id, action in enumerate(actions_list):
         if action not in MOVE_DELTAS:
@@ -723,6 +788,9 @@ def evaluate_episode(
         "reservations_expired": 0,
         "supporter_assignments": 0,
         "supporter_replacements": 0,
+        "reservations_completed": 0,
+        "supporter_involved_successful_pickup": 0,
+        "immediate_heavy_pickups": 0,
     }
 
     action_counts = np.zeros(
@@ -732,6 +800,7 @@ def evaluate_episode(
     probability_sums = np.zeros_like(action_counts, dtype=np.float64)
 
     visited_positions = [set() for _ in range(env.num_agents)]
+    reward_component_totals = np.zeros(4, dtype=np.float64)
 
     initial_positions = _denormalize_positions(
         current_td.get("observation")[:, :2],
@@ -752,6 +821,7 @@ def evaluate_episode(
         obs_only_td = TensorDict(
             {
                 "observation": current_td.get("observation"),
+                "action_mask": current_td.get("action_mask"),
             },
             batch_size=env.batch_size,
             device=env.device,
@@ -826,6 +896,9 @@ def evaluate_episode(
         # Reward and termination.
         reward_t = next_td.get("reward")
         done_t = next_td.get("done")
+        reward_components = next_td.get("reward_components", default=None)
+        if isinstance(reward_components, torch.Tensor):
+            reward_component_totals += reward_components.detach().cpu().numpy()
 
         step_team_reward = float(
             extract_team_reward(reward_t).item()
@@ -855,6 +928,11 @@ def evaluate_episode(
             key: float(value)
             for key, value in totals.items()
         },
+        "original_reward": float(reward_component_totals[:3].sum()),
+        "base_step_reward": float(reward_component_totals[0]),
+        "event_reward": float(reward_component_totals[1]),
+        "completion_reward": float(reward_component_totals[2]),
+        "pbrs_reward": float(reward_component_totals[3]),
     }
 
     # Per-agent diagnostics.
@@ -996,6 +1074,12 @@ def print_summary(
         ("reservations_expired", "Reservations Expired"),
         ("supporter_assignments", "Supporter Assignments"),
         ("supporter_replacements", "Supporter Replacements"),
+        ("reservations_completed", "Reservations Completed"),
+        (
+            "supporter_involved_successful_pickup",
+            "Supporters in Successful Pickups",
+        ),
+        ("immediate_heavy_pickups", "Immediate Heavy Pickups"),
     )
 
     for key, label in resource_metrics:
@@ -1003,6 +1087,20 @@ def print_summary(
             f"{label + ':':34s}"
             f"{summary[f'mean_{key}']:8.2f}"
         )
+
+    print(
+        "Heavy collaboration (mean per episode): "
+        f"reserved-pickups={summary['mean_reservations_completed']:.2f}, "
+        f"successful supporters={summary['mean_supporter_involved_successful_pickup']:.2f}, "
+        f"immediate pairs={summary['mean_immediate_heavy_pickups']:.2f}"
+    )
+    print(
+        "Reward components (mean per episode): "
+        f"base={summary['mean_base_step_reward']:.3f}, "
+        f"events={summary['mean_event_reward']:.3f}, "
+        f"completion={summary['mean_completion_reward']:.3f}, "
+        f"PBRS={summary['mean_pbrs_reward']:.3f}"
+    )
 
     print("-" * 72)
     print("ACTION EFFICIENCY (mean agent-steps per episode)")

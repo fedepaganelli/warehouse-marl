@@ -1,0 +1,36 @@
+experiment:
+  name: mappo_current_coordinated_7x7
+  seed: 42
+  device: cpu
+  checkpoint_dir: checkpoints/mappo_current_coordinated_seed_42
+  save_interval: 50
+  log_interval: 10
+  action_masking: true
+  role_features: true
+  heavy_pickup_geometry: adjacent_distinct
+
+environment:
+  grid_size: 15
+  num_agents: 4
+  max_steps: 200
+  reservation_timeout: 25
+  progress_reward_scale: 0.1
+  progress_potential_mode: current
+
+network:
+  hidden_dim: 128
+
+mappo:
+  total_updates: 400
+  rollout_steps: 400
+  ppo_epochs: 4
+  mini_batch_size: 64
+  actor_lr: 0.0003
+  critic_lr: 0.0003
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_eps: 0.2
+  value_coef: 0.5
+  entropy_coef: 0.01
+  max_grad_norm: 0.5
+  normalize_advantages: true

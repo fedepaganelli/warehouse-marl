@@ -99,7 +99,7 @@ def test_standard_resources_receive_distinct_single_agent_assignments():
 
 def test_available_heavy_resource_uses_two_simultaneous_interactions():
     env, state = make_env_state(
-        positions=[(1, 13), (1, 12), (7, 5), (9, 7)],
+        positions=[(0, 13), (1, 12), (7, 5), (9, 7)],
         statuses=[
             WarehouseEnv.DELIVERED,
             WarehouseEnv.DELIVERED,
@@ -131,7 +131,7 @@ def test_available_heavy_resource_uses_two_simultaneous_interactions():
 
 def test_existing_heavy_reservation_keeps_owner_and_assigns_adjacent_helper():
     env, state = make_env_state(
-        positions=[(1, 13), (1, 12), (7, 5), (9, 7)],
+        positions=[(0, 13), (1, 12), (7, 5), (9, 7)],
         statuses=[
             WarehouseEnv.DELIVERED,
             WarehouseEnv.DELIVERED,

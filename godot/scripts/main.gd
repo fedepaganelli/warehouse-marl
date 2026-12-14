@@ -335,12 +335,17 @@ func _update_hud(state: Dictionary) -> void:
 		mission_status = "COMPLETED"
 	elif bool(state.get("done", false)):
 		mission_status = "TIME LIMIT"
-	_episode_label.text = "Episode %d · Step %d / %d\nReturn %+.3f · Last reward %+.3f\nMission: %s" % [
+	var reward_parts: Dictionary = state.get("reward_components", {})
+	_episode_label.text = "Episode %d · Step %d / %d\nReturn %+.3f · Last reward %+.3f\nBase %+.3f · Events %+.3f · Complete %+.3f · PBRS %+.3f\nMission: %s" % [
 		int(state.get("episode_id", 0)),
 		int(state.get("step", 0)),
 		maximum_steps,
 		float(state.get("episode_return", 0.0)),
 		float(state.get("team_reward", 0.0)),
+		float(reward_parts.get("base_step", 0.0)),
+		float(reward_parts.get("events", 0.0)),
+		float(reward_parts.get("mission_completion", 0.0)),
+		float(reward_parts.get("pbrs", 0.0)),
 		mission_status,
 	]
 
@@ -350,10 +355,11 @@ func _update_hud(state: Dictionary) -> void:
 		var position: Array = robot.get("position", [0, 0])
 		var carried: Variant = robot.get("carrying_resource")
 		var carrying_text := "none" if carried == null else "R%d" % int(carried)
+		var role_text := str(robot.get("role", "free")).capitalize()
 		var action: Variant = robot.get("last_action")
 		var action_name := "—" if not (action is Dictionary) else str(action.get("name", "—"))
-		_robots_label[index].text = "R%d   (%d, %d)   carrying %s   ·   %s" % [
-			int(robot.get("id", index)), int(position[0]), int(position[1]), carrying_text, action_name
+		_robots_label[index].text = "R%d   (%d, %d)   %s   carrying %s   ·   %s" % [
+			int(robot.get("id", index)), int(position[0]), int(position[1]), role_text, carrying_text, action_name
 		]
 
 	var resources: Array = state.get("resources", [])

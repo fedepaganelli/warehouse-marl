@@ -56,12 +56,14 @@ def test_specs_and_dimensions():
     assert env.action_spec.n == 6
     assert tuple(env.action_spec.shape) == (4,)
 
-    expected_local_obs_dim = 2 + 6 * 9 + 3 + 1  # 60
+    expected_local_obs_dim = 2 + 6 * 49 + 3 + 1 + 4  # 304
     assert env.local_obs_dim == expected_local_obs_dim
     assert tuple(
         env.observation_spec["observation"].shape
     ) == (4, expected_local_obs_dim)
     assert env.observation_spec["observation"].dtype == torch.float32
+    assert tuple(env.observation_spec["action_mask"].shape) == (4, 6)
+    assert env.observation_spec["action_mask"].dtype == torch.bool
 
     assert tuple(
         env.observation_spec["global_state"].shape
@@ -70,6 +72,76 @@ def test_specs_and_dimensions():
 
     assert env.observation_spec["resource_status"].n == 4
     assert env.observation_spec["collab_status"].n == 3
+
+
+def test_local_observation_uses_centered_7x7_maps_and_marks_outside_as_obstacle():
+    env = WarehouseEnv()
+    td = env.reset()
+    _place_robots(env, [[0, 0], [5, 5], [8, 8], [13, 13]])
+    observation, global_state = env._get_observations()
+
+    assert observation.shape == (4, 304)
+    assert global_state.shape == (276,)
+    maps = observation[:, 2:296].reshape(4, 6, 7, 7)
+    # Agent is at the center of its own local map, and is omitted from the
+    # other-robots channel.
+    assert maps[0, 5, 3, 3] == 0
+    # From (0, 0), local cell (row 3, col 2) is world (-1, 0).
+    assert maps[0, 0, 3, 2] == 1
+    # A real shelf cell is represented at its translated local coordinate.
+    _place_robots(env, [[5, 3], [0, 0], [8, 8], [13, 13]])
+    observation, _ = env._get_observations()
+    maps = observation[:, 2:296].reshape(4, 6, 7, 7)
+    assert maps[0, 0, 3, 0] == 1  # world obstacle (2, 3)
+
+
+def test_action_mask_blocks_boundaries_and_static_obstacles_only():
+    env = WarehouseEnv()
+    env.reset()
+    _place_robots(env, [[0, 0], [2, 2], [5, 5], [8, 8]])
+    masks = env._get_action_mask()
+    assert masks[0, env.NOOP]
+    assert not masks[0, env.UP]
+    assert not masks[0, env.LEFT]
+    assert masks[0, env.DOWN]
+    assert masks[0, env.RIGHT]
+
+    # From (2,2), DOWN enters shelf cell (2,3); RIGHT is occupied by a
+    # different robot but remains available because movement is simultaneous.
+    _place_robots(env, [[2, 2], [3, 2], [5, 5], [8, 8]])
+    masks = env._get_action_mask()
+    assert not masks[0, env.DOWN]
+    assert masks[0, env.RIGHT]
+
+
+def test_interact_mask_preserves_standard_and_heavy_cooperation():
+    env = WarehouseEnv()
+    env.reset()
+    _place_robots(env, [[1, 1], [4, 4], [5, 5], [13, 13]])
+    env._resource_status.fill_(env.DELIVERED)
+    env._resource_positions[0] = torch.tensor([1, 1], device=env.device)
+    env._resource_types[0] = env.STANDARD
+    env._resource_status[0] = env.AVAILABLE
+    env._resource_positions[1] = torch.tensor([4, 5], device=env.device)
+    env._resource_types[1] = env.HEAVY
+    env._resource_status[1] = env.AVAILABLE
+    _place_robots(env, [[1, 1], [4, 5], [4, 4], [13, 13]])
+    masks = env._get_action_mask()
+    assert masks[0, env.INTERACT]  # Standard pickup at the resource.
+    assert not masks[1, env.INTERACT]  # Heavy pickup is from adjacent cells.
+    assert masks[2, env.INTERACT]  # Adjacent owner/helper can interact.
+    assert not masks[3, env.INTERACT]
+
+    # Reserved-resource sensing omits owner/type, so adjacent agents remain
+    # eligible to interact and an assigned supporter is never masked.
+    env._resource_status[1] = env.RESERVED
+    env._resource_owner[1] = 1
+    env._resource_supporter[1] = 2
+    _place_robots(env, [[1, 1], [3, 5], [4, 4], [13, 13]])
+    masks = env._get_action_mask()
+    assert masks[1, env.INTERACT]
+    assert masks[2, env.INTERACT]
+    assert torch.all(masks[:, env.NOOP])
 
 
 def test_reward_shaping_is_disabled_by_default():
@@ -268,11 +340,11 @@ def test_heavy_resource_reservation_and_cooperative_pickup():
     env = WarehouseEnv()
     env.reset()
 
-    # Heavy resource 2 is at [1, 13].
+    # Heavy resource 2 is at [1, 13]; robots stage in adjacent cells.
     _place_robots(
         env,
         [
-            [1, 13],
+            [0, 13],
             [2, 13],
             [6, 6],
             [8, 8],
@@ -329,7 +401,7 @@ def test_heavy_resource_can_be_picked_up_in_initial_timestep():
     _place_robots(
         env,
         [
-            [1, 13],
+            [0, 13],
             [2, 13],
             [6, 6],
             [8, 8],
@@ -365,7 +437,7 @@ def test_supporter_is_assigned_after_reservation():
     _place_robots(
         env,
         [
-            [1, 13],
+            [0, 13],
             [2, 13],
             [6, 6],
             [8, 8],
@@ -410,7 +482,7 @@ def test_valid_supporter_is_not_replaced_arbitrarily():
     _place_robots(
         env,
         [
-            [1, 13],
+            [0, 13],
             [2, 13],
             [1, 12],
             [8, 8],
@@ -463,7 +535,7 @@ def test_supporter_is_replaced_when_leaving_adjacency():
     _place_robots(
         env,
         [
-            [1, 13],
+            [0, 13],
             [2, 13],
             [1, 12],
             [8, 8],
@@ -520,7 +592,7 @@ def test_replacement_supporter_can_complete_cooperative_pickup():
     _place_robots(
         env,
         [
-            [1, 13],
+            [0, 13],
             [2, 13],
             [1, 12],
             [8, 8],
@@ -587,7 +659,7 @@ def test_reservation_timeout_releases_to_available():
     _place_robots(
         env,
         [
-            [1, 13],
+            [0, 13],
             [5, 5],
             [6, 6],
             [8, 8],
@@ -625,7 +697,7 @@ def test_owner_interactions_do_not_reset_reservation_timeout():
     _place_robots(
         env,
         [
-            [1, 13],
+            [0, 13],
             [5, 5],
             [6, 6],
             [8, 8],

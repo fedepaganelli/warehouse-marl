@@ -204,9 +204,9 @@ class CentralizedHeuristicController:
             elif task.kind == "standard" and positions[agent_id] == task.target:
                 actions[agent_id] = self.env.INTERACT
 
-        # Plan movement in priority order. Occupied start cells are treated
-        # as blocked because WarehouseEnv resolves all moves simultaneously
-        # and rejects entry into cells occupied at the beginning of a step.
+        # Plan movement in priority order. This heuristic conservatively
+        # treats occupied start cells as blocked; the environment itself can
+        # resolve chains of agents leaving their cells simultaneously.
         moving_agents = [
             agent_id
             for agent_id, task in enumerate(tasks)
@@ -316,8 +316,16 @@ class CentralizedHeuristicController:
                 continue
 
             resource_position = resource_positions[resource_id]
+            owner_goals = self._adjacent_walkable_cells(resource_position, obstacle_map)
+            owner_target = (
+                positions[owner_id]
+                if positions[owner_id] in owner_goals
+                else (self._best_adjacent_goal(
+                    positions[owner_id], resource_position, obstacle_map, positions, owner_id
+                ) or (positions[owner_id], 0))[0]
+            )
             tasks[owner_id] = AgentTask(
-                "heavy", resource_id, "owner", resource_position, True
+                "heavy", resource_id, "owner", owner_target, True
             )
             assigned_agents.add(owner_id)
 
@@ -345,6 +353,7 @@ class CentralizedHeuristicController:
                         obstacle_map,
                         positions,
                         candidate,
+                        exclude_cells={owner_target},
                     )
                     if choice is not None:
                         goal, distance = choice
@@ -420,10 +429,9 @@ class CentralizedHeuristicController:
             )
             if pair is None:
                 continue
-            owner_id, supporter_id, supporter_goal = pair
-            resource_goal = resource_positions[resource_id]
+            owner_id, supporter_id, owner_goal, supporter_goal = pair
             tasks[owner_id] = AgentTask(
-                "heavy", resource_id, "owner", resource_goal
+                "heavy", resource_id, "owner", owner_goal
             )
             tasks[supporter_id] = AgentTask(
                 "heavy", resource_id, "supporter", supporter_goal
@@ -438,39 +446,41 @@ class CentralizedHeuristicController:
         free_agents: list[int],
         positions: list[Coordinate],
         obstacle_map: ObstacleGrid,
-    ) -> tuple[int, int, Coordinate] | None:
+    ) -> tuple[int, int, Coordinate, Coordinate] | None:
         choices = []
         adjacent_cells = self._adjacent_walkable_cells(
             resource_position,
             obstacle_map,
         )
         for owner_id in free_agents:
-            owner_path = self._find_path(
-                positions[owner_id], resource_position, obstacle_map
-            )
-            if owner_path is None:
-                continue
             for supporter_id in free_agents:
                 if supporter_id == owner_id:
                     continue
-                for goal in adjacent_cells:
-                    supporter_path = self._find_path(
-                        positions[supporter_id], goal, obstacle_map
-                    )
-                    if supporter_path is None:
+                for owner_goal in adjacent_cells:
+                    owner_path = self._find_path(positions[owner_id], owner_goal, obstacle_map)
+                    if owner_path is None:
                         continue
-                    occupied_penalty = 50 if any(
-                        other_id != supporter_id and position == goal
-                        for other_id, position in enumerate(positions)
-                    ) else 0
-                    score = len(owner_path) + len(supporter_path) + occupied_penalty
-                    choices.append(
-                        (score, owner_id, supporter_id, goal)
-                    )
+                    for supporter_goal in adjacent_cells:
+                        if supporter_goal == owner_goal:
+                            continue
+                        supporter_path = self._find_path(
+                            positions[supporter_id], supporter_goal, obstacle_map
+                        )
+                        if supporter_path is None:
+                            continue
+                        occupied_penalty = sum(
+                            50 for aid, position in enumerate(positions)
+                            if aid not in (owner_id, supporter_id)
+                            and position in (owner_goal, supporter_goal)
+                        )
+                        score = len(owner_path) + len(supporter_path) + occupied_penalty
+                        choices.append(
+                            (score, owner_id, supporter_id, owner_goal, supporter_goal)
+                        )
         if not choices:
             return None
-        _, owner_id, supporter_id, goal = min(choices)
-        return owner_id, supporter_id, goal
+        _, owner_id, supporter_id, owner_goal, supporter_goal = min(choices)
+        return owner_id, supporter_id, owner_goal, supporter_goal
 
     def _assign_clearance_tasks(
         self,
@@ -524,9 +534,13 @@ class CentralizedHeuristicController:
         obstacle_map: ObstacleGrid,
         positions: list[Coordinate],
         agent_id: int,
+        exclude_cells: set[Coordinate] | None = None,
     ) -> tuple[Coordinate, int] | None:
         choices = []
+        excluded = exclude_cells or set()
         for goal in self._adjacent_walkable_cells(resource_position, obstacle_map):
+            if goal in excluded:
+                continue
             path = self._find_path(start, goal, obstacle_map)
             if path is None:
                 continue
@@ -577,7 +591,10 @@ class CentralizedHeuristicController:
             return False
         sx, sy = positions[supporter_id]
         rx, ry = resource_position
-        return abs(sx - rx) + abs(sy - ry) == 1
+        return (
+            abs(sx - rx) + abs(sy - ry) == 1
+            and positions[supporter_id] != positions[owner_id]
+        )
 
     def _decode_positions(self, observation: torch.Tensor) -> list[Coordinate]:
         coordinates = torch.round(

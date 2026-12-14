@@ -17,6 +17,7 @@ ACTION_NAMES = ("NOOP", "UP", "DOWN", "LEFT", "RIGHT", "INTERACT")
 RESOURCE_TYPE_NAMES = ("standard", "heavy")
 RESOURCE_STATUS_NAMES = ("available", "reserved", "carried", "delivered")
 COLLABORATION_STATUS_NAMES = ("none", "waiting_supporter", "supporter_ready")
+ROLE_NAMES = ("free", "owner", "supporter", "carrier")
 
 
 def _next_tensordict(step_output: TensorDict) -> TensorDict:
@@ -90,7 +91,10 @@ class WarehouseVisualizationRunner:
 
         observation = self.current_td.get("observation")
         actor_input = TensorDict(
-            {"observation": observation.detach().clone()},
+            {
+                "observation": observation.detach().clone(),
+                "action_mask": self.current_td.get("action_mask").detach().clone(),
+            },
             batch_size=self.env.batch_size,
             device=self.env.device,
         )
@@ -126,6 +130,8 @@ class WarehouseVisualizationRunner:
         positions = coords.to(dtype=torch.int64).cpu().tolist()
 
         robot_carrying = self.current_td.get("carrying").detach().cpu().tolist()
+        observations = observation.detach().cpu()
+        role_start = self.env.role_feature_start
         robots = [
             {
                 "id": agent_id,
@@ -135,6 +141,7 @@ class WarehouseVisualizationRunner:
                     if int(robot_carrying[agent_id]) >= 0
                     else None
                 ),
+                "role": ROLE_NAMES[int(torch.argmax(observations[agent_id, role_start:role_start + 4]).item())],
                 "last_action": (
                     None
                     if self.last_actions[agent_id] is None
@@ -159,6 +166,15 @@ class WarehouseVisualizationRunner:
         supporters = self.current_td.get("resource_supporter").detach().cpu().tolist()
         collaboration = self.current_td.get("collab_status").detach().cpu().tolist()
         reservation_ages = self.current_td.get("reservation_age").detach().cpu().tolist()
+        event_counts = {
+            name: int(value)
+            for name, value in zip(
+                self.env.EVENT_NAMES,
+                self.current_td.get("event_counts").detach().cpu().tolist(),
+                strict=True,
+            )
+        }
+        reward_components = self.current_td.get("reward_components").detach().cpu().tolist()
         resources = [
             {
                 "id": resource_id,
@@ -188,6 +204,13 @@ class WarehouseVisualizationRunner:
             "robots": robots,
             "resources": resources,
             "team_reward": float(self.team_reward),
+            "reward_components": {
+                "base_step": float(reward_components[0]),
+                "events": float(reward_components[1]),
+                "mission_completion": float(reward_components[2]),
+                "pbrs": float(reward_components[3]),
+            },
+            "event_counts": event_counts,
             "episode_return": float(self.episode_return),
             "mission_completed": bool(self.env._mission_completed),
             "terminated": bool(self.terminated),

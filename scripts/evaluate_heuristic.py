@@ -375,16 +375,16 @@ def write_report(
         "mutation. The Python WarehouseEnv remains the only simulator.",
         "",
         "Standard resources are assigned to one free robot. Heavy resources "
-        "are assigned an owner and a distinct supporter. For a new heavy task, "
-        "the owner waits on the resource cell until the supporter reaches an "
-        "adjacent cell; both then interact on the same step. Existing valid "
+        "are assigned an owner and a distinct supporter. Both stage on distinct "
+        "walkable cells adjacent to the resource and interact on the same step. "
+        "Existing valid "
         "reservations retain their owner and supporter where possible. Carriers "
         "always prioritize delivery to the station.",
         "",
         "Routes use BFS over the obstacle map supplied by the environment. "
-        "Movement planning reserves destination cells in priority order, "
-        "treats cells occupied at the beginning of a step as unavailable, and "
-        "therefore prevents same-cell conflicts and head-on swaps. Idle robots "
+        "Movement planning reserves destination cells in priority order and "
+        "conservatively avoids other robots' occupied cells. The environment "
+        "resolves simultaneous chains, destination conflicts and swaps. Idle robots "
         "clear active task cells such as the delivery station when needed.",
         "",
         "## Evaluation setup",
@@ -393,7 +393,7 @@ def write_report(
         f"- Episodes per seed: {episodes_per_seed} ({total_episodes} total)",
         f"- Warehouse: 15×15, four robots, {max_steps}-step horizon",
         "- Environment settings match the reference: reservation timeout 25, "
-        "60-dimensional local observation, shaping "
+        "304-dimensional local observation, shaping "
         "scale 0.1 and gamma 0.99.",
         "- Returns are omitted; metrics count task outcomes and action events "
         "directly rather than comparing reward trajectories.",

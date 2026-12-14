@@ -12,6 +12,8 @@ class SharedActor(nn.Module):
 
     Reads:
         - "observation": tensor of shape (*batch_shape, num_agents, obs_dim)
+        - optional "action_mask": bool tensor of shape
+          (*batch_shape, num_agents, num_actions)
 
     Writes:
         - "action": tensor of shape (*batch_shape, num_agents), dtype int64
@@ -64,9 +66,29 @@ class SharedActor(nn.Module):
             )
         return self.net(obs.to(dtype=torch.float32))
 
-    def get_dist(self, obs: torch.Tensor) -> Categorical:
-        """Return a Categorical distribution over individual agent actions."""
+    def get_dist(
+        self,
+        obs: torch.Tensor,
+        action_mask: torch.Tensor | None = None,
+    ) -> Categorical:
+        """Return a categorical policy with invalid actions excluded."""
         logits = self.get_logits(obs)
+        if action_mask is not None:
+            if action_mask.shape != (*logits.shape[:-1], self.num_actions):
+                raise ValueError(
+                    "Expected action_mask shape "
+                    f"{(*logits.shape[:-1], self.num_actions)}, received "
+                    f"{tuple(action_mask.shape)}"
+                )
+            action_mask = action_mask.to(device=logits.device, dtype=torch.bool)
+            # NOOP is the safe fallback if a caller supplies an empty mask.
+            action_mask = action_mask.clone()
+            empty = ~action_mask.any(dim=-1)
+            action_mask[..., 0] |= empty
+            logits = logits.masked_fill(
+                ~action_mask,
+                torch.finfo(logits.dtype).min,
+            )
         return Categorical(logits=logits)
 
     def forward(
@@ -75,7 +97,8 @@ class SharedActor(nn.Module):
         deterministic: bool = False,
     ) -> TensorDict:
         obs = tensordict.get("observation")
-        dist = self.get_dist(obs)
+        action_mask = tensordict.get("action_mask", None)
+        dist = self.get_dist(obs, action_mask)
 
         if deterministic:
             action = torch.argmax(dist.probs, dim=-1)
@@ -94,6 +117,7 @@ class SharedActor(nn.Module):
         self,
         obs: torch.Tensor,
         actions: torch.Tensor,
+        action_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Evaluate log_prob and entropy for given observations and actions during PPO updates.
@@ -106,7 +130,7 @@ class SharedActor(nn.Module):
             log_prob: (*batch_shape, num_agents)
             entropy: (*batch_shape, num_agents)
         """
-        dist = self.get_dist(obs)
+        dist = self.get_dist(obs, action_mask)
         actions = actions.to(dtype=torch.int64)
         log_prob = dist.log_prob(actions).to(dtype=torch.float32)
         entropy = dist.entropy().to(dtype=torch.float32)

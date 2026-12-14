@@ -215,11 +215,14 @@ def collect_rollout(
         record = TensorDict(
             {
                 "observation": current_td.get("observation").detach().clone(),
+                "action_mask": current_td.get("action_mask").detach().clone(),
                 "global_state": current_td.get("global_state").detach().clone(),
                 "next_global_state": next_global_state_t,
                 "action": policy_td.get("action").detach().clone(),
                 "sample_log_prob": policy_td.get("sample_log_prob").detach().clone(),
                 "reward": reward_t,
+                "reward_components": next_td.get("reward_components").detach().clone(),
+                "event_counts": next_td.get("event_counts").detach().clone(),
                 "done": done_t,
                 "terminated": terminated_t,
                 "truncated": truncated_t,
@@ -252,7 +255,7 @@ def collect_rollout(
         else:
             next_state_dict: dict[str, torch.Tensor] = {}
 
-            for key in ("observation", "global_state"):
+            for key in ("observation", "global_state", "action_mask"):
                 val = next_td.get(key, default=None)
                 if val is None:
                     val = current_td.get(key)
@@ -450,7 +453,15 @@ def main() -> None:
                 mappo=mappo,
                 update=update,
                 seed=args.seed,
-                config=vars(args),
+                config={
+                    **vars(args),
+                    "observation_dim": obs_dim,
+                    "global_state_dim": state_dim,
+                    "local_map_size": 7,
+                    "action_masking": True,
+                    "role_features": ["free", "owner", "supporter", "carrier"],
+                    "heavy_pickup_geometry": "two_distinct_adjacent_cells",
+                },
                 env=env,
                 current_td=current_td,
                 recent_episodes=recent_episodes,
@@ -476,7 +487,10 @@ def main() -> None:
                 f"Success: {comp_rate:5.1f}% | "
                 f"ActorLoss: {train_metrics.get('loss/actor', 0.0):7.4f} | "
                 f"CriticLoss: {train_metrics.get('loss/critic', 0.0):7.4f} | "
-                f"Entropy: {train_metrics.get('loss/entropy', 0.0):6.4f}"
+                f"Entropy: {train_metrics.get('loss/entropy', 0.0):6.4f} | "
+                f"r_base/event/done/PBRS: "
+                f"{rollout.get('reward_components').mean(dim=0).tolist()} | "
+                f"events: {rollout.get('event_counts').sum(dim=0).tolist()}"
             )
 
 

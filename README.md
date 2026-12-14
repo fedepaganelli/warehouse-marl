@@ -1,28 +1,32 @@
 # Warehouse MARL
 
-Warehouse MARL is a cooperative multi-agent reinforcement-learning application. Four robots learn to collect and deliver two standard and two heavy resources in a 15×15 warehouse. Heavy pickup requires an owner at the resource and a distinct adjacent supporter; both must interact together. The project focuses on learning cooperative behavior with MAPPO and Potential-Based Reward Shaping (PBRS), without explicit inter-agent communication.
+Warehouse MARL is a cooperative multi-agent learning application. Four homogeneous robots learn with MAPPO to collect and deliver two standard and two heavy resources in a 15×15 warehouse. Python's `WarehouseEnv` is authoritative for movement, collisions, resource interactions, shared reward and the 200-step terminal horizon. Godot 4 visualizes states received over the Python WebSocket bridge; it does not simulate the warehouse.
 
-## Environment and learning architecture
+## MAPPO and observations
 
-Python's `WarehouseEnv` is the authoritative simulator for movement, collisions, reservations, resource handling, rewards and the 200-step task horizon. Each robot receives its own 60-dimensional local observation. MAPPO uses one shared Actor for decentralized decisions and a centralized Critic during training (CTDE). All robots receive the same team reward.
+A shared Actor chooses actions from each robot's local observation. A centralized Critic uses the 276-dimensional global state during training (CTDE). There is no inter-agent messaging. The six actions remain NOOP, UP, DOWN, LEFT, RIGHT and INTERACT.
 
-The original task reward is −0.01 per step, +1 for a standard pickup, +2 for a cooperative heavy pickup, +5/+8 for standard/heavy delivery, and +10 when all resources have been delivered. PBRS adds
+Each Actor observation is 304 dimensions:
 
-```text
-F(s, s') = beta * (gamma * Phi(s') - Phi(s))
-r' = r + F
-```
+- 2 normalized absolute coordinates;
+- six channel-major 7×7 local maps (294 values): obstacle/boundary, available standard, available heavy, reserved resources, delivery station, and other robots;
+- 3 carrying-status one-hot values;
+- normalized remaining time;
+- 4 one-hot features for the robot's own role: free, owner, supporter or carrier.
 
-The environment supports two potentials:
+The local grid is centered on the robot at `(3,3)`, with row/column flattening within each channel. Out-of-grid cells are encoded as obstacles. Role features report only the observing robot's own operational state; they do not reveal target assignments or other robots' intentions.
 
-- `current`: the existing global mean-distance potential, retained as a comparison baseline.
-- `task_aware`: a resource-state cost for available, reserved, carried and delivered resources, including owner/supporter positions for heavy resources.
+Directional actions are masked at boundaries and static shelves. NOOP remains available. INTERACT is masked only when no valid local interaction is possible. During simultaneous movement, destination conflicts use rotating priority; chains can enter cells vacated in the same step, head-on swaps are rejected, and a four-robot cycle is permitted when destinations are unique.
 
-The two shaped configurations use `beta=0.1`, `gamma=0.99` and identical MAPPO settings. The 200-step horizon is treated as terminal: terminal potential and GAE bootstrap are zero at either mission completion or the task horizon. Consequently, new runs are not directly comparable in episode return or timeout bootstrapping with historical checkpoints trained under the previous timeout semantics. Historical files and results remain unchanged.
+## Resource mechanics and rewards
 
-## Install and test
+A standard resource is picked up by one robot standing on its cell. Heavy pickup requires an owner and supporter on two different valid orthogonal cells adjacent to the resource, both interacting in the same timestep. An owner may reserve from an adjacent cell. Leaving the valid staging ring releases the reservation; a supporter who leaves can be replaced. The owner carries the heavy resource after pickup, while the supporter returns to the free role.
 
-Use Python 3.11 or newer from the repository root:
+The original shared task reward is −0.01 per step, +1/+2 for standard/heavy pickup, +5/+8 for standard/heavy delivery, and +10 for completing the mission. PBRS remains `beta * (gamma * Phi(next) - Phi(current))`; the prepared experiment selects the existing `current` potential with `beta=0.1` and `gamma=0.99`. Training logs and evaluation outputs separately report base-step, event, completion and PBRS reward components without changing their sum.
+
+## Install, tests and training
+
+Install the project and run the test suite from the repository root:
 
 ```bash
 python -m pip install -e .
@@ -30,55 +34,50 @@ python -m pip install pytest
 python -m pytest -v
 ```
 
-## Train
-
-The default configuration is the unshaped reward baseline:
+The ready-to-run fresh experiment is `configs/mappo_current_coordinated_7x7.yaml` (seed 42, 400 updates). It writes to a new checkpoint directory and has a dedicated log:
 
 ```bash
-python scripts/train.py --config configs/mappo.yaml
+set -o pipefail
+mkdir -p logs
+.venv/bin/python scripts/train.py \
+  --config configs/mappo_current_coordinated_7x7.yaml \
+  --seed 42 --total-updates 400 \
+  --checkpoint-dir checkpoints/mappo_current_coordinated_seed_42 \
+  --save-interval 50 --log-interval 10 \
+  2>&1 | tee logs/mappo_current_coordinated_seed_42.log
 ```
 
-Train with the existing potential or the task-aware potential in separate checkpoint directories:
+The command starts from fresh initialization; do not pass `--resume-from` or `--warm-start-from`.
+
+Evaluate the update-400 checkpoint on five reproducible evaluation seeds, in both modes:
 
 ```bash
-python scripts/train.py --config configs/mappo_shaped_current.yaml
-python scripts/train.py --config configs/mappo_shaped_task_aware.yaml
+for seed in 123 124 125 126 127; do
+  .venv/bin/python scripts/evaluate.py \
+    --checkpoint checkpoints/mappo_current_coordinated_seed_42/mappo_update_0400.pt \
+    --episodes 50 --seed "$seed"
+done
+for seed in 123 124 125 126 127; do
+  .venv/bin/python scripts/evaluate.py \
+    --checkpoint checkpoints/mappo_current_coordinated_seed_42/mappo_update_0400.pt \
+    --episodes 50 --seed "$seed" --stochastic
+done
 ```
 
-Both shaped configurations use fresh weights by default. For reproducible comparisons, set distinct training seeds per run and keep the budget and evaluation protocol matched. Never select a final model solely from a small screening sample.
+These evaluations report completion, deliveries by type, movement conflicts, ineffective interactions, collaboration events and reward components. Partial deliveries must not be described as full mission completion.
 
-## Evaluate a MAPPO checkpoint
+## Godot visualization
 
-For example, evaluate the preserved update-400 shaped reference:
-
-```bash
-python scripts/evaluate.py \
-  --checkpoint checkpoints/reference/mappo_no_comm_shaped_update_0400.pt \
-  --episodes 50 --seed 123
-```
-
-Add `--stochastic` to sample from the Actor. The evaluator reads the potential mode and reward settings saved in new checkpoints. The preserved reference predates selectable potential modes and therefore defaults to `current`.
-
-## Historical references
-
-The preserved update-400 MAPPO checkpoint was evaluated on seeds 123–127, with 50 episodes per seed in deterministic and stochastic modes. Mission completion was 0% in both modes, but the agents delivered some standard and heavy resources. This is partial task progress, not full mission completion. The historical report is [`results/mappo_no_comm_reference_eval.md`](results/mappo_no_comm_reference_eval.md); its checkpoint and results were not changed by this refactor.
-
-The centralized heuristic completed 250/250 missions in its evaluation. It has privileged global-state access and is a feasibility reference, not a decentralized learned policy. See [`results/heuristic_baseline_eval.md`](results/heuristic_baseline_eval.md).
-
-## Godot 4 visualization
-
-Godot is a visualization client; Python continues to own simulation and policy decisions. Start the WebSocket server first:
+Start the Python server with the trained checkpoint:
 
 ```bash
-python scripts/serve_visualization.py \
-  --checkpoint checkpoints/reference/mappo_no_comm_shaped_update_0400.pt \
+.venv/bin/python scripts/serve_visualization.py \
+  --checkpoint checkpoints/mappo_current_coordinated_seed_42/mappo_update_0400.pt \
   --seed 123
 ```
 
-Then open `godot/` in Godot 4 and run `scenes/main.tscn`, or launch it with:
+Then open `godot/` in Godot 4 and run `scenes/main.tscn` (or use `godot --path godot`). Godot controls playback by sending step/reset commands and renders Python-provided robot roles, positions, resources, events and rewards. See [`godot/README.md`](godot/README.md).
 
-```bash
-godot --path godot
-```
+## Historical references
 
-The Godot client sends only step/reset controls and renders the state returned by Python. See [`godot/README.md`](godot/README.md) for controls and details.
+Earlier MAPPO evaluations and the centralized heuristic feasibility results remain in `results/`. Those measurements predate the coordinated movement resolver, adjacent-cell heavy pickup and role features, so they are historical context rather than directly comparable results for the new environment. The heuristic uses global state and is a centralized feasibility baseline, not a decentralized learned policy. Old MAPPO checkpoint artifacts are deliberately excluded from the coordinated run because they were trained with different observation and environment mechanics.

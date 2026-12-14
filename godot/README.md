@@ -14,7 +14,7 @@ From the repository root, start the Python simulation server first:
 
 ```bash
 .venv/bin/python scripts/serve_visualization.py \
-  --checkpoint checkpoints/reference/mappo_no_comm_shaped_update_0400.pt \
+  --checkpoint checkpoints/mappo_current_coordinated_seed_42/mappo_update_0400.pt \
   --seed 123
 ```
 
@@ -41,8 +41,9 @@ always explicit; the visualizer never resets or advances the task on its own.
 Python loads the MAPPO checkpoint, selects actions, owns all warehouse state,
 and applies every transition. It sends `hello` and protocol version 1 `state`
 messages over WebSocket. Godot sends only `step` and `reset` commands and
-renders the returned state. The client does not implement movement, collisions,
-resource rules, reservations, cooperation, or agent decisions.
+renders the returned state, including each robot’s own operational role and
+transition reward/event breakdown. The client does not implement movement,
+collisions, resource rules, reservations, cooperation, or agent decisions.
 
 The 15×15 floor, shelf blocks, delivery station, four color-coded robots, four
 crates, camera, lighting, and HUD are generated procedurally. Robot and resource

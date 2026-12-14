@@ -182,6 +182,7 @@ def build_current_tensordict(
 
     keys = (
         "observation",
+        "action_mask",
         "global_state",
         "obstacle_map",
         *RESOURCE_KEYS,
@@ -461,6 +462,7 @@ def inspect_episode(
         actor_input = TensorDict(
             {
                 "observation": current_td.get("observation"),
+                "action_mask": current_td.get("action_mask"),
             },
             batch_size=env.batch_size,
             device=env.device,

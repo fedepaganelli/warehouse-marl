@@ -58,6 +58,26 @@ class WarehouseEnv(EnvBase):
     COLLAB_WAITING_SUPPORTER = 1
     COLLAB_SUPPORTER_READY = 2
 
+    ROLE_FREE = 0
+    ROLE_OWNER = 1
+    ROLE_SUPPORTER = 2
+    ROLE_CARRIER = 3
+
+    # Stable order for the per-transition event_counts vector.
+    EVENT_NAMES = (
+        "standard_pickups",
+        "standard_deliveries",
+        "heavy_pickups",
+        "heavy_deliveries",
+        "reservations_created",
+        "reservations_completed",
+        "supporter_assignments",
+        "supporter_involved_successful_pickup",
+        "reservations_expired",
+        "supporter_replacements",
+        "immediate_heavy_pickups",
+    )
+
     def __init__(
         self,
         grid_size: int = 15,
@@ -206,6 +226,11 @@ class WarehouseEnv(EnvBase):
             dtype=torch.int64,
             device=device,
         )
+        # Remembers that an invalid supporter was cleared so a later valid
+        # assignment can be counted as a replacement in the same episode.
+        self._supporter_replacement_pending = torch.zeros(
+            (self.num_resources,), dtype=torch.bool, device=device
+        )
 
         # Explicit collaboration state per resource.
         self._collab_status = torch.zeros(
@@ -247,7 +272,7 @@ class WarehouseEnv(EnvBase):
 
         # Local observation:
         # position (2)
-        # 6 local 3x3 maps (6 * 3 * 3 = 54):
+        # 6 local 7x7 maps (6 * 7 * 7 = 294):
         #   0: obstacles
         #   1: available standard resources
         #   2: available heavy resources
@@ -256,7 +281,8 @@ class WarehouseEnv(EnvBase):
         #   5: other robots
         # carrying one-hot (3)
         # remaining time (1)
-        self.local_obs_dim = 2 + 6 * 9 + 3 + 1
+        self.role_feature_start = 2 + 6 * 49 + 3 + 1
+        self.local_obs_dim = self.role_feature_start + 4
 
         # Centralized state for the Critic:
         # robot positions: num_agents * 2
@@ -286,6 +312,11 @@ class WarehouseEnv(EnvBase):
             observation=Unbounded(
                 shape=(num_agents, self.local_obs_dim),
                 dtype=torch.float32,
+                device=device,
+            ),
+            action_mask=Binary(
+                shape=(num_agents, 6),
+                dtype=torch.bool,
                 device=device,
             ),
             global_state=Unbounded(
@@ -350,6 +381,21 @@ class WarehouseEnv(EnvBase):
                 shape=(2,),
                 dtype=torch.int64,
                 device=device,
+            ),
+            reward_components=Unbounded(
+                shape=(4,), dtype=torch.float32, device=device
+            ),
+            event_counts=Unbounded(
+                shape=(len(self.EVENT_NAMES),), dtype=torch.int64, device=device
+            ),
+            productive_interactors=Binary(
+                shape=(num_agents,), dtype=torch.bool, device=device
+            ),
+            movement_blocked=Binary(
+                shape=(num_agents,), dtype=torch.bool, device=device
+            ),
+            movement_static_blocked=Binary(
+                shape=(num_agents,), dtype=torch.bool, device=device
             ),
             shape=self.batch_size,
             device=device,
@@ -713,6 +759,7 @@ class WarehouseEnv(EnvBase):
         self._resource_supporter[resource_id] = -1
         self._collab_status[resource_id] = self.COLLAB_NONE
         self._reservation_age[resource_id] = 0
+        self._supporter_replacement_pending[resource_id] = False
 
     def _release_reservation(self, resource_id: int):
         """
@@ -735,10 +782,8 @@ class WarehouseEnv(EnvBase):
         """
         Check whether an assigned supporter is still eligible.
 
-        A supporter must:
-        - be a different robot from the owner;
-        - not carry another resource;
-        - remain adjacent to the heavy resource.
+        A supporter must be free, distinct from the owner, and stand in
+        a different valid orthogonal neighbor cell of the resource.
         """
         if supporter_id < 0 or supporter_id >= self.num_agents:
             return False
@@ -754,20 +799,70 @@ class WarehouseEnv(EnvBase):
         rx = int(self._resource_positions[resource_id, 0].item())
         ry = int(self._resource_positions[resource_id, 1].item())
 
-        distance = (
-            abs(positions[supporter_id][0] - rx)
-            + abs(positions[supporter_id][1] - ry)
+        return (
+            self._is_adjacent_cell(positions[supporter_id], [rx, ry])
+            and positions[supporter_id] != positions[owner_id]
         )
 
-        return distance == 1
+    def _is_valid_cell(self, position: list[int] | tuple[int, int]) -> bool:
+        x, y = int(position[0]), int(position[1])
+        return (
+            0 <= x < self.grid_size
+            and 0 <= y < self.grid_size
+            and not bool(self._obstacle_map[y, x].item())
+        )
 
-    def _update_reservations_timeout(self):
+    def _adjacent_cells(self, resource_id: int) -> list[list[int]]:
+        """Return valid orthogonal cells around a resource, in stable order."""
+        rx, ry = self._resource_positions[resource_id].tolist()
+        candidates = ([rx, ry - 1], [rx, ry + 1], [rx - 1, ry], [rx + 1, ry])
+        return [list(cell) for cell in candidates if self._is_valid_cell(cell)]
+
+    def _is_adjacent_cell(self, position, resource_position) -> bool:
+        return (
+            abs(int(position[0]) - int(resource_position[0]))
+            + abs(int(position[1]) - int(resource_position[1]))
+            == 1
+            and self._is_valid_cell(position)
+        )
+
+    def _priority_key(self, agent_id: int) -> int:
+        """Step-rotating deterministic priority without a permanent ID bias."""
+        return (int(agent_id) - (self._step_count % self.num_agents)) % self.num_agents
+
+    def _agent_roles(self) -> torch.Tensor:
+        roles = torch.zeros((self.num_agents, 4), dtype=torch.float32, device=self.device)
+        role_ids = [self.ROLE_FREE] * self.num_agents
+        for resource_id in range(self.num_resources):
+            if int(self._resource_status[resource_id].item()) != self.RESERVED:
+                continue
+            owner = int(self._resource_owner[resource_id].item())
+            supporter = int(self._resource_supporter[resource_id].item())
+            if 0 <= owner < self.num_agents:
+                if role_ids[owner] != self.ROLE_FREE:
+                    raise RuntimeError("An agent cannot own multiple active tasks.")
+                role_ids[owner] = self.ROLE_OWNER
+            if 0 <= supporter < self.num_agents:
+                if role_ids[supporter] != self.ROLE_FREE:
+                    raise RuntimeError("An agent cannot support multiple active tasks.")
+                role_ids[supporter] = self.ROLE_SUPPORTER
+        for agent_id, resource_id in enumerate(self._carrying.tolist()):
+            if resource_id >= 0:
+                if role_ids[agent_id] != self.ROLE_FREE:
+                    raise RuntimeError("A carrier cannot hold a reservation role.")
+                role_ids[agent_id] = self.ROLE_CARRIER
+        for agent_id, role_id in enumerate(role_ids):
+            roles[agent_id, role_id] = 1.0
+        return roles
+
+    def _update_reservations_timeout(self) -> int:
         """
         Advance reservation timers and release expired reservations.
 
         The timer starts when a reservation is created and is never
         reset by owner interactions or supporter replacement.
         """
+        expired = 0
         for resource_id in range(self.num_resources):
             if self._resource_status[resource_id] != self.RESERVED:
                 self._reservation_age[resource_id] = 0
@@ -777,8 +872,10 @@ class WarehouseEnv(EnvBase):
 
             if age >= self.reservation_timeout:
                 self._release_reservation(resource_id)
+                expired += 1
             else:
                 self._reservation_age[resource_id] = age
+        return expired
 
     # ---------------------------------------------------------
     # OBSERVATIONS AND GLOBAL STATE
@@ -803,7 +900,7 @@ class WarehouseEnv(EnvBase):
         # 4: delivery station
         # 5: other robots
         local_maps = torch.zeros(
-            (self.num_agents, 6, 3, 3),
+            (self.num_agents, 6, 7, 7),
             dtype=torch.float32,
             device=self.device,
         )
@@ -812,13 +909,13 @@ class WarehouseEnv(EnvBase):
             x = int(self._positions[i, 0].item())
             y = int(self._positions[i, 1].item())
 
-            for dy in range(-1, 2):
-                for dx in range(-1, 2):
+            for dy in range(-3, 4):
+                for dx in range(-3, 4):
                     nx = x + dx
                     ny = y + dy
 
-                    ly = dy + 1
-                    lx = dx + 1
+                    ly = dy + 3
+                    lx = dx + 3
 
                     # Out-of-bounds cells are treated as obstacles.
                     if not (
@@ -900,6 +997,7 @@ class WarehouseEnv(EnvBase):
             local_maps.flatten(start_dim=1),
             carrying_one_hot,
             remaining_time,
+            self._agent_roles(),
         ]
         observation = torch.cat(observation_parts, dim=-1)
 
@@ -950,8 +1048,85 @@ class WarehouseEnv(EnvBase):
 
         return observation, global_state
 
+    def _get_action_mask(self) -> torch.Tensor:
+        """Return locally computable valid-action masks for all agents.
+
+        Movement validity uses only static geometry. INTERACT validity uses
+        the agent's own carrying state and resource/station information within
+        one cell. Reserved resources don't expose their type or role in the
+        local observation, so an adjacent reserved cell conservatively keeps
+        INTERACT available to preserve possible heavy-support/replacement
+        behavior.
+        """
+        masks = torch.ones(
+            (self.num_agents, 6), dtype=torch.bool, device=self.device
+        )
+        deltas = self._action_deltas
+        role_features = self._agent_roles()
+        for agent_id in range(self.num_agents):
+            x = int(self._positions[agent_id, 0].item())
+            y = int(self._positions[agent_id, 1].item())
+            own_role = int(torch.argmax(role_features[agent_id]).item())
+
+            # NOOP remains available. Only static walls and boundaries are
+            # masked; other robots may move simultaneously.
+            for action in (self.UP, self.DOWN, self.LEFT, self.RIGHT):
+                nx = x + int(deltas[action, 0].item())
+                ny = y + int(deltas[action, 1].item())
+                masks[agent_id, action] = (
+                    0 <= nx < self.grid_size
+                    and 0 <= ny < self.grid_size
+                    and not bool(self._obstacle_map[ny, nx].item())
+                )
+
+            carrying_id = int(self._carrying[agent_id].item())
+            if carrying_id >= 0:
+                # Delivery is the only interaction available while carrying.
+                masks[agent_id, self.INTERACT] = bool(
+                    torch.equal(self._positions[agent_id], self._delivery_station)
+                )
+                continue
+
+            can_interact = False
+            for resource_id in range(self.num_resources):
+                rx = int(self._resource_positions[resource_id, 0].item())
+                ry = int(self._resource_positions[resource_id, 1].item())
+                dx = abs(x - rx)
+                dy = abs(y - ry)
+                manhattan = dx + dy
+                if max(dx, dy) > 3:
+                    continue
+
+                status = int(self._resource_status[resource_id].item())
+                resource_type = int(self._resource_types[resource_id].item())
+                if status == self.AVAILABLE:
+                    if own_role == self.ROLE_FREE and (
+                        (resource_type == self.STANDARD and manhattan == 0) or (
+                        resource_type == self.HEAVY and manhattan == 1)
+                    ):
+                        can_interact = True
+                        break
+                elif (
+                    status == self.RESERVED
+                    and resource_type == self.HEAVY
+                    and manhattan == 1
+                ):
+                    owner = int(self._resource_owner[resource_id].item())
+                    supporter = int(self._resource_supporter[resource_id].item())
+                    is_assigned = agent_id in (owner, supporter)
+                    if is_assigned or own_role == self.ROLE_FREE:
+                        can_interact = True
+                        break
+
+            masks[agent_id, self.INTERACT] = can_interact
+
+        # Defensive invariant: NOOP must always be legal.
+        masks[:, self.NOOP] = True
+        return masks
+
     def _get_state_fields(self):
         return {
+            "action_mask": self._get_action_mask(),
             "obstacle_map": self._obstacle_map.clone(),
             "resource_positions": self._resource_positions.clone(),
             "resource_types": self._resource_types.clone(),
@@ -963,6 +1138,11 @@ class WarehouseEnv(EnvBase):
             "reservation_age": self._reservation_age.clone(),
             "carrying": self._carrying.clone(),
             "delivery_station": self._delivery_station.clone(),
+            "reward_components": torch.zeros(4, dtype=torch.float32, device=self.device),
+            "event_counts": torch.zeros(len(self.EVENT_NAMES), dtype=torch.int64, device=self.device),
+            "productive_interactors": torch.zeros(self.num_agents, dtype=torch.bool, device=self.device),
+            "movement_blocked": torch.zeros(self.num_agents, dtype=torch.bool, device=self.device),
+            "movement_static_blocked": torch.zeros(self.num_agents, dtype=torch.bool, device=self.device),
         }
 
     # ---------------------------------------------------------
@@ -977,6 +1157,7 @@ class WarehouseEnv(EnvBase):
         self._resource_carrier.fill_(-1)
         self._resource_owner.fill_(-1)
         self._resource_supporter.fill_(-1)
+        self._supporter_replacement_pending.zero_()
         self._collab_status.zero_()
         self._reservation_age.zero_()
         self._carrying.fill_(-1)
@@ -1033,366 +1214,292 @@ class WarehouseEnv(EnvBase):
     # ---------------------------------------------------------
 
     def _resolve_movements(self, actions):
-        candidates = (
-            self._positions + self._action_deltas[actions]
-        )
+        """Resolve simultaneous moves through destination and occupancy dependencies.
 
-        blocked = torch.zeros(
-            self.num_agents,
-            dtype=torch.bool,
-            device=self.device,
-        )
+        Same-target conflicts use a deterministic step-rotating winner. A
+        chain can advance when its tail reaches an empty cell. Direct swaps
+        and cycles shorter than four are rejected; a four-agent cycle is
+        allowed when all destinations are unique (which is guaranteed after
+        target conflict resolution).
+        """
+        starts = [tuple(map(int, row)) for row in self._positions.tolist()]
+        action_ids = [int(value) for value in actions.tolist()]
+        desired = [
+            (starts[i][0] + int(self._action_deltas[action_ids[i], 0].item()),
+             starts[i][1] + int(self._action_deltas[action_ids[i], 1].item()))
+            for i in range(self.num_agents)
+        ]
 
-        outside = (
-            (candidates[:, 0] < 0)
-            | (candidates[:, 0] >= self.grid_size)
-            | (candidates[:, 1] < 0)
-            | (candidates[:, 1] >= self.grid_size)
-        )
+        valid = [False] * self.num_agents
+        static_blocked = [False] * self.num_agents
+        for i, destination in enumerate(desired):
+            moving = destination != starts[i]
+            geometry_valid = self._is_valid_cell(destination)
+            static_blocked[i] = moving and not geometry_valid
+            valid[i] = moving and geometry_valid
 
-        blocked |= outside
+        # Select one contender for each target cell. Other contenders stay put.
+        by_destination: dict[tuple[int, int], list[int]] = {}
+        for i, destination in enumerate(desired):
+            if valid[i]:
+                by_destination.setdefault(destination, []).append(i)
+        for contenders in by_destination.values():
+            if len(contenders) > 1:
+                winner = min(contenders, key=self._priority_key)
+                for agent_id in contenders:
+                    valid[agent_id] = agent_id == winner
 
-        safe_x = candidates[:, 0].clamp(0, self.grid_size - 1)
-        safe_y = candidates[:, 1].clamp(0, self.grid_size - 1)
+        occupant_at = {position: i for i, position in enumerate(starts)}
+        status = [0] * self.num_agents  # 0 unknown, 1 visiting, 2 allowed, 3 blocked
+        stack: list[int] = []
 
-        hits_obstacle = self._obstacle_map[safe_y, safe_x]
-        blocked |= hits_obstacle
+        def can_move(agent_id: int) -> bool:
+            if not valid[agent_id]:
+                status[agent_id] = 3
+                return False
+            if status[agent_id] == 2:
+                return True
+            if status[agent_id] == 3:
+                return False
+            if status[agent_id] == 1:
+                cycle_start = stack.index(agent_id)
+                cycle = stack[cycle_start:]
+                # A 2-cycle is a forbidden head-on swap; only a full cycle of
+                # four agents is accepted in this four-robot environment.
+                accepted = len(cycle) == self.num_agents
+                for member in cycle:
+                    status[member] = 2 if accepted else 3
+                return accepted
 
-        for i in range(self.num_agents):
-            for j in range(i + 1, self.num_agents):
-                same_destination = torch.equal(
-                    candidates[i],
-                    candidates[j],
+            status[agent_id] = 1
+            stack.append(agent_id)
+            occupant = occupant_at.get(desired[agent_id])
+            if occupant is None:
+                accepted = True
+            else:
+                accepted = can_move(occupant)
+            stack.pop()
+            if status[agent_id] == 1:
+                status[agent_id] = 2 if accepted else 3
+            return status[agent_id] == 2
+
+        for agent_id in range(self.num_agents):
+            can_move(agent_id)
+
+        updated = self._positions.clone()
+        for agent_id in range(self.num_agents):
+            if status[agent_id] == 2:
+                updated[agent_id] = torch.tensor(
+                    desired[agent_id], dtype=torch.int64, device=self.device
                 )
-
-                if same_destination:
-                    blocked[i] = True
-                    blocked[j] = True
-
-            for j in range(self.num_agents):
-                if i == j:
-                    continue
-
-                occupied = torch.equal(
-                    candidates[i],
-                    self._positions[j],
-                )
-
-                if occupied:
-                    blocked[i] = True
-
-        self._positions[~blocked] = candidates[~blocked]
+        final_positions = [tuple(map(int, row)) for row in updated.tolist()]
+        if len(set(final_positions)) != self.num_agents:
+            raise RuntimeError("Movement resolver produced overlapping robot positions.")
+        self._positions = updated
+        moved = torch.tensor(
+            [status[i] == 2 for i in range(self.num_agents)],
+            dtype=torch.bool, device=self.device,
+        )
+        blocked = torch.tensor(
+            [
+                action_ids[i] in (self.UP, self.DOWN, self.LEFT, self.RIGHT)
+                and not bool(moved[i].item())
+                for i in range(self.num_agents)
+            ], dtype=torch.bool, device=self.device,
+        )
+        static = torch.tensor(static_blocked, dtype=torch.bool, device=self.device)
+        return blocked, static
 
     # ---------------------------------------------------------
     # RESOURCE INTERACTIONS
     # ---------------------------------------------------------
 
     def _resolve_interactions(self, actions):
-        """
-        Resolve deliveries, single-step pickups, and heavy reservations.
-
-        Standard resource:
-            A free robot on the resource cell executing INTERACT picks
-            it up in a single step.
-
-        Heavy resource:
-            A free robot on the resource cell becomes the reservation
-            owner by interacting.
-
-            A second free robot adjacent to the resource can become
-            the supporter by interacting.
-
-            The owner and supporter must interact simultaneously to
-            complete the cooperative pickup.
-
-            The owner remains fixed until pickup or reservation timeout.
-            The supporter can be replaced if it becomes unavailable,
-            leaves the adjacent cells, or starts carrying a resource.
-
-            The reservation timeout is not renewed by further
-            interactions or supporter replacement.
-        """
-        actions_list = actions.tolist()
+        """Resolve pickups, deliveries, and reservations after movement."""
+        action_ids = [int(x) for x in actions.tolist()]
         positions = self._positions.tolist()
         carrying = self._carrying.tolist()
-        resource_positions = self._resource_positions.tolist()
         station = self._delivery_station.tolist()
+        used: set[int] = set()
+        reward = 0.0
+        events = {name: 0 for name in self.EVENT_NAMES}
+        productive = [False] * self.num_agents
 
-        used_agents = set()
-        team_reward = 0.0
+        def priority(ids):
+            return sorted(ids, key=self._priority_key)
 
-        # -----------------------------------------------------
-        # 1. DELIVERIES
-        # -----------------------------------------------------
-        for agent_id in range(self.num_agents):
-            resource_id = carrying[agent_id]
+        def free(aid: int) -> bool:
+            if carrying[aid] >= 0 or aid in used:
+                return False
+            for rid in range(self.num_resources):
+                if int(self._resource_status[rid].item()) != self.RESERVED:
+                    continue
+                if int(self._resource_owner[rid].item()) == aid:
+                    return False
+                if int(self._resource_supporter[rid].item()) == aid:
+                    return False
+            return True
 
-            if resource_id == -1:
+        def complete_heavy(rid: int, owner: int, supporter: int, immediate: bool):
+            nonlocal reward
+            self._resource_status[rid] = self.CARRIED
+            self._resource_carrier[rid] = owner
+            self._carrying[owner] = rid
+            carrying[owner] = rid
+            used.update((owner, supporter))
+            self._clear_reservation(rid)
+            events["heavy_pickups"] += 1
+            events["reservations_completed"] += int(not immediate)
+            events["supporter_assignments"] += int(immediate)
+            events["supporter_involved_successful_pickup"] += 1
+            events["immediate_heavy_pickups"] += int(immediate)
+            productive[owner] = productive[supporter] = True
+            reward += 2.0
+
+        # Deliveries resolve first. Released carriers become eligible next step.
+        for aid in priority(range(self.num_agents)):
+            rid = carrying[aid]
+            if rid < 0 or action_ids[aid] != self.INTERACT or positions[aid] != station:
                 continue
+            kind = int(self._resource_types[rid].item())
+            self._resource_status[rid] = self.DELIVERED
+            self._resource_carrier[rid] = -1
+            self._carrying[aid] = -1
+            carrying[aid] = -1
+            self._clear_reservation(rid)
+            used.add(aid)
+            productive[aid] = True
+            events["standard_deliveries" if kind == self.STANDARD else "heavy_deliveries"] += 1
+            reward += 5.0 if kind == self.STANDARD else 8.0
 
-            if actions_list[agent_id] != self.INTERACT:
+        for rid in range(self.num_resources):
+            if int(self._resource_types[rid].item()) != self.HEAVY:
                 continue
-
-            if positions[agent_id] != station:
-                continue
-
-            resource_type = int(
-                self._resource_types[resource_id].item()
-            )
-
-            self._resource_status[resource_id] = self.DELIVERED
-            self._resource_carrier[resource_id] = -1
-            self._clear_reservation(resource_id)
-            self._carrying[agent_id] = -1
-
-            carrying[agent_id] = -1
-            used_agents.add(agent_id)
-
-            if resource_type == self.STANDARD:
-                team_reward += 5.0
-            else:
-                team_reward += 8.0
-
-        # -----------------------------------------------------
-        # 2. HEAVY RESOURCE PICKUPS AND RESERVATIONS
-        # -----------------------------------------------------
-        for resource_id in range(self.num_resources):
-            status = int(self._resource_status[resource_id].item())
-
+            status = int(self._resource_status[rid].item())
             if status not in (self.AVAILABLE, self.RESERVED):
                 continue
+            adjacent = self._adjacent_cells(rid)
 
-            if (
-                int(self._resource_types[resource_id].item())
-                != self.HEAVY
-            ):
-                continue
+            if status == self.RESERVED:
+                owner = int(self._resource_owner[rid].item())
+                supporter = int(self._resource_supporter[rid].item())
+                replacing_supporter = False
+                if owner < 0 or owner >= self.num_agents:
+                    self._release_reservation(rid)
+                    status = self.AVAILABLE
+                elif positions[owner] not in adjacent or carrying[owner] >= 0:
+                    self._release_reservation(rid)
+                    used.add(owner)
+                    status = self.AVAILABLE
+                    owner = -1
+                elif supporter >= 0 and not self._is_valid_supporter(
+                    rid, supporter, positions, carrying
+                ):
+                    self._resource_supporter[rid] = -1
+                    self._collab_status[rid] = self.COLLAB_WAITING_SUPPORTER
+                    self._supporter_replacement_pending[rid] = True
+                    supporter = -1
 
-            rx, ry = resource_positions[resource_id]
+                if status == self.RESERVED:
+                    if supporter < 0:
+                        replacements = priority([
+                            aid for aid in range(self.num_agents)
+                            if aid != owner and action_ids[aid] == self.INTERACT
+                            and positions[aid] in adjacent
+                            and positions[aid] != positions[owner] and free(aid)
+                        ])
+                        if replacements:
+                            supporter = replacements[0]
+                            self._resource_supporter[rid] = supporter
+                            self._collab_status[rid] = self.COLLAB_SUPPORTER_READY
+                            events["supporter_assignments"] += 1
+                            if bool(self._supporter_replacement_pending[rid].item()):
+                                events["supporter_replacements"] += 1
+                                self._supporter_replacement_pending[rid] = False
+                            productive[supporter] = True
 
-            # -------------------------------------------------
-            # 2A. RESOURCE CURRENTLY AVAILABLE
-            # -------------------------------------------------
-            if status == self.AVAILABLE:
-                owner_candidates = [
-                    agent_id
-                    for agent_id in range(self.num_agents)
-                    if (
-                        positions[agent_id] == [rx, ry]
-                        and actions_list[agent_id] == self.INTERACT
-                        and carrying[agent_id] == -1
-                        and agent_id not in used_agents
-                    )
-                ]
-
-                if not owner_candidates:
+                    if supporter >= 0:
+                        self._collab_status[rid] = self.COLLAB_SUPPORTER_READY
+                        owner_ready = (
+                            positions[owner] in adjacent
+                            and action_ids[owner] == self.INTERACT
+                            and owner not in used
+                        )
+                        supporter_ready = (
+                            positions[supporter] in adjacent
+                            and positions[supporter] != positions[owner]
+                            and action_ids[supporter] == self.INTERACT
+                            and supporter not in used
+                            and carrying[supporter] < 0
+                        )
+                        if owner_ready and supporter_ready:
+                            complete_heavy(rid, owner, supporter, immediate=False)
+                            continue
+                        if owner_ready:
+                            used.add(owner)
+                        if action_ids[supporter] == self.INTERACT:
+                            used.add(supporter)
+                    else:
+                        self._collab_status[rid] = self.COLLAB_WAITING_SUPPORTER
+                        if action_ids[owner] == self.INTERACT:
+                            used.add(owner)
                     continue
 
-                owner_id = min(owner_candidates)
-
-                # Look for a supporter interacting in the same step.
-                supporter_candidates = [
-                    agent_id
-                    for agent_id in range(self.num_agents)
-                    if (
-                        agent_id != owner_id
-                        and actions_list[agent_id] == self.INTERACT
-                        and carrying[agent_id] == -1
-                        and agent_id not in used_agents
-                        and (
-                            abs(positions[agent_id][0] - rx)
-                            + abs(positions[agent_id][1] - ry)
-                        ) == 1
-                    )
-                ]
-
-                if supporter_candidates:
-                    supporter_id = min(supporter_candidates)
-
-                    # Cooperative pickup completed immediately.
-                    self._resource_status[resource_id] = self.CARRIED
-                    self._resource_carrier[resource_id] = owner_id
-                    self._carrying[owner_id] = resource_id
-
-                    carrying[owner_id] = resource_id
-
-                    used_agents.add(owner_id)
-                    used_agents.add(supporter_id)
-
-                    self._clear_reservation(resource_id)
-
-                    team_reward += 2.0
-                    continue
-
-                # No supporter available: create a reservation.
-                self._resource_status[resource_id] = self.RESERVED
-                self._resource_owner[resource_id] = owner_id
-                self._resource_supporter[resource_id] = -1
-                self._collab_status[resource_id] = (
-                    self.COLLAB_WAITING_SUPPORTER
-                )
-                self._reservation_age[resource_id] = 0
-
-                used_agents.add(owner_id)
+            # Available resource, including one released when its owner leaves.
+            owners = priority([
+                aid for aid in range(self.num_agents)
+                if action_ids[aid] == self.INTERACT and positions[aid] in adjacent
+                and free(aid)
+            ])
+            if not owners:
                 continue
-
-            # -------------------------------------------------
-            # 2B. RESOURCE ALREADY RESERVED
-            # -------------------------------------------------
-            owner_id = int(
-                self._resource_owner[resource_id].item()
-            )
-
-            supporter_id = int(
-                self._resource_supporter[resource_id].item()
-            )
-
-            # Defensive consistency check.
-            if owner_id < 0 or owner_id >= self.num_agents:
-                self._release_reservation(resource_id)
-                continue
-
-            # Check whether the current supporter is still eligible.
-            if not self._is_valid_supporter(
-                resource_id=resource_id,
-                supporter_id=supporter_id,
-                positions=positions,
-                carrying=carrying,
-            ):
-                self._resource_supporter[resource_id] = -1
-                supporter_id = -1
-
-            # -------------------------------------------------
-            # 2C. ASSIGN OR REPLACE SUPPORTER
-            # -------------------------------------------------
-            if supporter_id == -1:
-                replacement_candidates = [
-                    agent_id
-                    for agent_id in range(self.num_agents)
-                    if (
-                        agent_id != owner_id
-                        and actions_list[agent_id] == self.INTERACT
-                        and carrying[agent_id] == -1
-                        and agent_id not in used_agents
-                        and (
-                            abs(positions[agent_id][0] - rx)
-                            + abs(positions[agent_id][1] - ry)
-                        ) == 1
-                    )
-                ]
-
-                if replacement_candidates:
-                    supporter_id = min(replacement_candidates)
-
-                    self._resource_supporter[resource_id] = supporter_id
-
-            # Keep collaboration state synchronized with the assignment.
-            if supporter_id == -1:
-                self._collab_status[resource_id] = (
-                    self.COLLAB_WAITING_SUPPORTER
-                )
+            owner = owners[0]
+            helpers = priority([
+                aid for aid in range(self.num_agents)
+                if aid != owner and action_ids[aid] == self.INTERACT
+                and positions[aid] in adjacent and positions[aid] != positions[owner]
+                and free(aid)
+            ])
+            if helpers:
+                complete_heavy(rid, owner, helpers[0], immediate=True)
             else:
-                self._collab_status[resource_id] = (
-                    self.COLLAB_SUPPORTER_READY
-                )
+                self._resource_status[rid] = self.RESERVED
+                self._resource_owner[rid] = owner
+                self._resource_supporter[rid] = -1
+                self._collab_status[rid] = self.COLLAB_WAITING_SUPPORTER
+                self._reservation_age[rid] = 0
+                used.add(owner)
+                productive[owner] = True
+                events["reservations_created"] += 1
 
-            # -------------------------------------------------
-            # 2D. COOPERATIVE PICKUP
-            # -------------------------------------------------
-            owner_ready = (
-                positions[owner_id] == [rx, ry]
-                and actions_list[owner_id] == self.INTERACT
-                and carrying[owner_id] == -1
-                and owner_id not in used_agents
-            )
-
-            supporter_ready = (
-                supporter_id != -1
-                and actions_list[supporter_id] == self.INTERACT
-                and carrying[supporter_id] == -1
-                and supporter_id not in used_agents
-                and self._is_valid_supporter(
-                    resource_id=resource_id,
-                    supporter_id=supporter_id,
-                    positions=positions,
-                    carrying=carrying,
-                )
-            )
-
-            if owner_ready and supporter_ready:
-                self._resource_status[resource_id] = self.CARRIED
-                self._resource_carrier[resource_id] = owner_id
-                self._carrying[owner_id] = resource_id
-
-                carrying[owner_id] = resource_id
-
-                used_agents.add(owner_id)
-                used_agents.add(supporter_id)
-
-                self._clear_reservation(resource_id)
-
-                team_reward += 2.0
+        # Standard pickup remains one-agent and requires standing on the crate.
+        for rid in range(self.num_resources):
+            if (int(self._resource_types[rid].item()) != self.STANDARD
+                    or int(self._resource_status[rid].item()) != self.AVAILABLE):
                 continue
-
-            # An interaction by the owner does not renew the timer.
-            if owner_ready:
-                used_agents.add(owner_id)
-
-            # A previously assigned supporter may interact while
-            # waiting for the owner, but cannot be used elsewhere
-            # during the same timestep.
-            if (
-                supporter_id != -1
-                and actions_list[supporter_id] == self.INTERACT
-                and supporter_id not in used_agents
-            ):
-                used_agents.add(supporter_id)
-
-        # -----------------------------------------------------
-        # 3. STANDARD RESOURCE PICKUPS
-        # -----------------------------------------------------
-        for resource_id in range(self.num_resources):
-            status = int(self._resource_status[resource_id].item())
-
-            if status not in (self.AVAILABLE, self.RESERVED):
-                continue
-
-            if (
-                int(self._resource_types[resource_id].item())
-                != self.STANDARD
-            ):
-                continue
-
-            rx, ry = resource_positions[resource_id]
-
-            candidates = [
-                agent_id
-                for agent_id in range(self.num_agents)
-                if (
-                    positions[agent_id] == [rx, ry]
-                    and actions_list[agent_id] == self.INTERACT
-                    and carrying[agent_id] == -1
-                    and agent_id not in used_agents
-                )
-            ]
-
+            target = self._resource_positions[rid].tolist()
+            candidates = priority([
+                aid for aid in range(self.num_agents)
+                if positions[aid] == target and action_ids[aid] == self.INTERACT
+                and free(aid)
+            ])
             if not candidates:
                 continue
+            aid = candidates[0]
+            self._resource_status[rid] = self.CARRIED
+            self._resource_carrier[rid] = aid
+            self._carrying[aid] = rid
+            carrying[aid] = rid
+            used.add(aid)
+            productive[aid] = True
+            events["standard_pickups"] += 1
+            reward += 1.0
 
-            agent_id = min(candidates)
-
-            self._resource_status[resource_id] = self.CARRIED
-            self._resource_carrier[resource_id] = agent_id
-            self._carrying[agent_id] = resource_id
-
-            carrying[agent_id] = resource_id
-            used_agents.add(agent_id)
-
-            self._clear_reservation(resource_id)
-
-            team_reward += 1.0
-
-        return team_reward
+        return (
+            reward,
+            events,
+            torch.tensor(productive, dtype=torch.bool, device=self.device),
+        )
 
     # ---------------------------------------------------------
     # ENVIRONMENT STEP
@@ -1420,14 +1527,16 @@ class WarehouseEnv(EnvBase):
             potential_before = self._progress_potential()
 
         # All movements are resolved from the same timestep.
-        self._resolve_movements(actions)
+        movement_blocked, movement_static_blocked = self._resolve_movements(actions)
 
         # Interactions are evaluated after movement resolution.
-        interaction_reward = self._resolve_interactions(actions)
+        interaction_reward, event_counts, productive_interactors = (
+            self._resolve_interactions(actions)
+        )
         completion_reward = 0.0
 
         # Advance reservation ages and release expired reservations.
-        self._update_reservations_timeout()
+        event_counts["reservations_expired"] = self._update_reservations_timeout()
 
         self._step_count += 1
         mission_complete = bool(
@@ -1462,8 +1571,16 @@ class WarehouseEnv(EnvBase):
             progress_reward = float(progress_reward.item())
 
         # Shared team reward.
-        team_reward = (
-            -0.01 + interaction_reward + completion_reward + progress_reward
+        team_reward = -0.01 + interaction_reward + completion_reward + progress_reward
+        event_count_tensor = torch.tensor(
+            [event_counts[name] for name in self.EVENT_NAMES],
+            dtype=torch.int64,
+            device=self.device,
+        )
+        reward_components = torch.tensor(
+            [-0.01, interaction_reward, completion_reward, progress_reward],
+            dtype=torch.float32,
+            device=self.device,
         )
 
         done = terminated or truncated
@@ -1482,6 +1599,11 @@ class WarehouseEnv(EnvBase):
                 "observation": observation,
                 "global_state": global_state,
                 **self._get_state_fields(),
+                "reward_components": reward_components,
+                "event_counts": event_count_tensor,
+                "productive_interactors": productive_interactors,
+                "movement_blocked": movement_blocked,
+                "movement_static_blocked": movement_static_blocked,
                 "reward": reward,
                 "done": torch.tensor(
                     [done],
@@ -1521,6 +1643,7 @@ class WarehouseEnv(EnvBase):
             "_resource_carrier",
             "_resource_owner",
             "_resource_supporter",
+            "_supporter_replacement_pending",
             "_collab_status",
             "_reservation_age",
             "_carrying",
@@ -1589,6 +1712,7 @@ class WarehouseEnv(EnvBase):
             "_resource_carrier",
             "_resource_owner",
             "_resource_supporter",
+            "_supporter_replacement_pending",
             "_collab_status",
             "_reservation_age",
             "_carrying",
