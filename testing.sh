@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-config=configs/mappo_current_coordinated_7x7.yaml
+config=configs/mappo.yaml
 checkpoint_update=800
 
 if [[ ! -f "$config" ]]; then

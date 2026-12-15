@@ -3,7 +3,7 @@ set -o pipefail
 mkdir -p logs
 
 .venv/bin/python scripts/train.py \
-  --config configs/mappo_current_coordinated_7x7.yaml \
+  --config configs/mappo.yaml \
   --seed 42 \
   --total-updates 400 \
   --checkpoint-dir checkpoints/mappo_current_coordinated_seed_42 \
