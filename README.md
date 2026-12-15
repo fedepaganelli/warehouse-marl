@@ -1,6 +1,6 @@
 # Warehouse MARL
 
-Warehouse MARL is a cooperative multi-agent learning application. Four homogeneous robots learn with MAPPO to collect and deliver two standard and two heavy resources in a 15×15 warehouse. Python's `WarehouseEnv` is authoritative for movement, collisions, resource interactions, shared reward and the 200-step terminal horizon. Godot 4 visualizes states received over the Python WebSocket bridge; it does not simulate the warehouse.
+Warehouse MARL is a cooperative multi-agent learning application. Four homogeneous robots learn with MAPPO to collect and deliver two standard and two heavy resources in a 15×15 warehouse. Python's `WarehouseEnv` is authoritative for movement, collisions, resource interactions, shared reward and the 300-step terminal horizon. Godot 4 visualizes states received over the Python WebSocket bridge; it does not simulate the warehouse.
 
 ## MAPPO and observations
 
