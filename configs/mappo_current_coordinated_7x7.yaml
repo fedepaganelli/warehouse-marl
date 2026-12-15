@@ -1,6 +1,6 @@
 experiment:
   name: mappo_current_coordinated_7x7
-  seed: 42
+  seed: 65
   device: cpu
   checkpoint_dir: checkpoints/mappo_current_coordinated_seed_42
   save_interval: 50
@@ -12,13 +12,13 @@ experiment:
 environment:
   grid_size: 15
   num_agents: 4
-  max_steps: 200
+  max_steps: 300
   reservation_timeout: 25
-  progress_reward_scale: 0.1
+  progress_reward_scale: 0.2
   progress_potential_mode: current
 
 network:
-  hidden_dim: 128
+  hidden_dim: 256
 
 mappo:
   total_updates: 400
@@ -31,6 +31,6 @@ mappo:
   gae_lambda: 0.95
   clip_eps: 0.2
   value_coef: 0.5
-  entropy_coef: 0.01
+  entropy_coef: 0.05
   max_grad_norm: 0.5
   normalize_advantages: true
