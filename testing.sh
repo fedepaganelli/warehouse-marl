@@ -27,7 +27,6 @@ values = (
     environment["max_steps"],
     environment["reservation_timeout"],
     environment["progress_reward_scale"],
-    environment["progress_potential_mode"],
     mappo["gamma"],
 )
 for value in values:
@@ -42,8 +41,7 @@ num_agents=${settings[3]}
 max_steps=${settings[4]}
 reservation_timeout=${settings[5]}
 progress_reward_scale=${settings[6]}
-progress_potential_mode=${settings[7]}
-gamma=${settings[8]}
+gamma=${settings[7]}
 checkpoint="$checkpoint_dir/mappo_update_$(printf '%04d' "$checkpoint_update").pt"
 log_prefix=$(basename "$checkpoint_dir")
 mkdir -p logs
@@ -69,7 +67,6 @@ for mode in deterministic stochastic; do
       --max-steps "$max_steps" \
       --reservation-timeout "$reservation_timeout" \
       --progress-reward-scale "$progress_reward_scale" \
-      --progress-potential-mode "$progress_potential_mode" \
       --gamma "$gamma" \
       "${stochastic_args[@]}" \
       2>&1 | tee "logs/${log_prefix}_${mode}_${eval_seed}.log"

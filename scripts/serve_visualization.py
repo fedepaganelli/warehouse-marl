@@ -65,9 +65,6 @@ def main() -> None:
         "progress_reward_scale": _config_value(
             saved_config, "environment", "progress_reward_scale", 0.0
         ),
-        "progress_potential_mode": _config_value(
-            saved_config, "environment", "progress_potential_mode", "current"
-        ),
         "progress_shaping_gamma": _config_value(
             saved_config, "mappo", "gamma", saved_config.get("gamma", 0.99)
         ),
@@ -116,7 +113,7 @@ def main() -> None:
         f"max_steps={env.max_steps}, reservation_timeout={env.reservation_timeout}, "
         f"progress_reward_scale={env.progress_reward_scale}, "
         f"shaping_gamma={env.progress_shaping_gamma}, "
-        f"potential={env.progress_potential_mode}"
+        "potential=current"
     )
     print(f"Observation dimension: {obs_dim}")
     print(f"Policy mode: {mode}")

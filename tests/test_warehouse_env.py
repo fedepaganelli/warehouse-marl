@@ -289,13 +289,11 @@ def test_standard_resource_single_step_pickup_and_delivery():
     assert int(td.get("carrying")[0].item()) == -1
 
 
-@pytest.mark.parametrize("potential_mode", ["current", "task_aware"])
-def test_full_mission_completion_bonus_and_terminal_pbrs(potential_mode: str):
+def test_full_mission_completion_bonus_and_terminal_pbrs():
     beta = 0.1
     env = WarehouseEnv(
         max_steps=20,
         progress_reward_scale=beta,
-        progress_potential_mode=potential_mode,
     )
     env.reset()
 

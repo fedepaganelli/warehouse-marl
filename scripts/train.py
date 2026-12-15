@@ -105,12 +105,6 @@ def parse_args() -> argparse.Namespace:
         default=env_cfg.get("progress_reward_scale", 0.0),
         help="Scale beta for potential-based reward shaping.",
     )
-    parser.add_argument(
-        "--progress-potential-mode",
-        choices=("current", "task_aware"),
-        default=env_cfg.get("progress_potential_mode", "current"),
-        help="Select the global legacy or task-aware PBRS potential.",
-    )
     parser.add_argument("--hidden-dim", type=int, default=net_cfg.get("hidden_dim", 128))
     parser.add_argument(
         "--total-updates",
@@ -298,7 +292,6 @@ def main() -> None:
         reservation_timeout=args.reservation_timeout,
         progress_reward_scale=args.progress_reward_scale,
         progress_shaping_gamma=args.gamma,
-        progress_potential_mode=args.progress_potential_mode,
         device=device,
     )
     set_global_seeds(args.seed, env)

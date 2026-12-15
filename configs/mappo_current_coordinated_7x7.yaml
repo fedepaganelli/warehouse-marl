@@ -15,7 +15,6 @@ environment:
   max_steps: 300
   reservation_timeout: 25
   progress_reward_scale: 0.2
-  progress_potential_mode: current
 
 network:
   hidden_dim: 256

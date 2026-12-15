@@ -1,6 +1,4 @@
 from collections import deque
-import math
-
 import torch
 
 from tensordict import TensorDict
@@ -86,7 +84,6 @@ class WarehouseEnv(EnvBase):
         reservation_timeout: int = 25,
         progress_reward_scale: float = 0.0,
         progress_shaping_gamma: float = 0.99,
-        progress_potential_mode: str = "current",
         device: str | torch.device = "cpu",
     ):
 
@@ -123,11 +120,6 @@ class WarehouseEnv(EnvBase):
 
         if progress_reward_scale < 0.0:
             raise ValueError("progress_reward_scale must be non-negative.")
-        if progress_potential_mode not in {"current", "task_aware"}:
-            raise ValueError(
-                "progress_potential_mode must be 'current' or 'task_aware'."
-            )
-
         if not 0.0 <= progress_shaping_gamma <= 1.0:
             raise ValueError("progress_shaping_gamma must be in [0, 1].")
 
@@ -137,7 +129,6 @@ class WarehouseEnv(EnvBase):
         self.reservation_timeout = reservation_timeout
         self.progress_reward_scale = float(progress_reward_scale)
         self.progress_shaping_gamma = float(progress_shaping_gamma)
-        self.progress_potential_mode = progress_potential_mode
 
         device = torch.device(device)
 
@@ -543,210 +534,10 @@ class WarehouseEnv(EnvBase):
         potential = -torch.stack(remaining_distances).mean()
         return potential
 
-    def _task_aware_potential(self) -> torch.Tensor:
-        """Return a bounded, resource-state-aware completion-cost potential.
-
-        Each resource contributes exactly once according to its current
-        status. Distances use the static obstacle-aware BFS table. The
-        potential uses global state for reward calculation only; policies
-        continue to receive their existing local observations.
-        """
-        if self._mission_completed or self._step_count >= self.max_steps:
-            return torch.zeros((), dtype=torch.float32, device=self.device)
-        unreachable = self.grid_size * self.grid_size
-        station = tuple(int(v) for v in self._delivery_station.tolist())
-        positions = [tuple(int(v) for v in row) for row in self._positions.tolist()]
-        carrying = [int(v) for v in self._carrying.tolist()]
-
-        def distance(start: tuple[int, int], goal: tuple[int, int]) -> float:
-            sx, sy = start
-            gx, gy = goal
-            if not (
-                0 <= sx < self.grid_size
-                and 0 <= sy < self.grid_size
-                and 0 <= gx < self.grid_size
-                and 0 <= gy < self.grid_size
-            ):
-                return float(unreachable)
-            value = float(self._path_distances[sy, sx, gy, gx].item())
-            if not math.isfinite(value) or value >= unreachable:
-                return float(unreachable)
-            return value
-
-        resource_positions = [
-            tuple(int(v) for v in row)
-            for row in self._resource_positions.tolist()
-        ]
-        statuses = [int(v) for v in self._resource_status.tolist()]
-        types = [int(v) for v in self._resource_types.tolist()]
-        owners = [int(v) for v in self._resource_owner.tolist()]
-        supporters = [int(v) for v in self._resource_supporter.tolist()]
-
-        # A currently valid owner/supporter is occupied by that reservation.
-        reserved_owners = {
-            owners[r]
-            for r, status in enumerate(statuses)
-            if status == self.RESERVED and 0 <= owners[r] < self.num_agents
-        }
-        valid_supporters: dict[int, bool] = {}
-        for resource_id, status in enumerate(statuses):
-            if status != self.RESERVED:
-                continue
-            supporter_id = supporters[resource_id]
-            if not (0 <= supporter_id < self.num_agents):
-                valid_supporters[resource_id] = False
-                continue
-            rx, ry = resource_positions[resource_id]
-            sx, sy = positions[supporter_id]
-            valid_supporters[resource_id] = (
-                supporter_id != owners[resource_id]
-                and carrying[supporter_id] == -1
-                and abs(sx - rx) + abs(sy - ry) == 1
-            )
-
-        reserved_supporters = {
-            supporters[r]
-            for r, is_valid in valid_supporters.items()
-            if is_valid
-        }
-        free_agents = [
-            agent_id
-            for agent_id in range(self.num_agents)
-            if carrying[agent_id] == -1
-            and agent_id not in reserved_owners
-            and agent_id not in reserved_supporters
-        ]
-
-        def adjacent_cells(resource_pos: tuple[int, int]) -> list[tuple[int, int]]:
-            rx, ry = resource_pos
-            cells = []
-            for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0)):
-                cell = (rx + dx, ry + dy)
-                x, y = cell
-                if (
-                    0 <= x < self.grid_size
-                    and 0 <= y < self.grid_size
-                    and not bool(self._obstacle_map[y, x].item())
-                ):
-                    cells.append(cell)
-            return cells
-
-        def distance_to_adjacent(
-            position: tuple[int, int], cells: list[tuple[int, int]]
-        ) -> float:
-            if not cells:
-                return float(unreachable)
-            return min(distance(position, cell) for cell in cells)
-
-        resource_costs: list[float] = []
-        max_route_cost = 2.0 * unreachable
-        for resource_id, status in enumerate(statuses):
-            resource_pos = resource_positions[resource_id]
-            resource_type = types[resource_id]
-
-            if status == self.DELIVERED:
-                cost = 0.0
-            elif status == self.CARRIED:
-                carrier_id = int(self._resource_carrier[resource_id].item())
-                if (
-                    0 <= carrier_id < self.num_agents
-                    and carrying[carrier_id] == resource_id
-                ):
-                    cost = distance(positions[carrier_id], station)
-                else:
-                    # Inconsistent states remain finite and visibly costly.
-                    cost = float(unreachable)
-            elif resource_type == self.STANDARD:
-                if status != self.AVAILABLE:
-                    # Standard resources are not reserved in WarehouseEnv.
-                    cost = max_route_cost
-                elif free_agents:
-                    cost = min(
-                        distance(positions[i], resource_pos)
-                        + distance(resource_pos, station)
-                        for i in free_agents
-                    )
-                else:
-                    cost = max_route_cost
-            elif status == self.AVAILABLE:
-                cells = adjacent_cells(resource_pos)
-                if len(free_agents) >= 2 and cells:
-                    station_distance = distance(resource_pos, station)
-                    cost = min(
-                        max(
-                            distance(positions[owner_id], resource_pos),
-                            distance_to_adjacent(positions[supporter_id], cells),
-                        )
-                        + station_distance
-                        for owner_id in free_agents
-                        for supporter_id in free_agents
-                        if owner_id != supporter_id
-                    )
-                else:
-                    cost = max_route_cost
-            elif status == self.RESERVED:
-                owner_id = owners[resource_id]
-                if not 0 <= owner_id < self.num_agents:
-                    # The environment releases malformed reservations. Until
-                    # then, use the same bounded opportunity estimate as an
-                    # available heavy resource.
-                    cells = adjacent_cells(resource_pos)
-                    if len(free_agents) >= 2 and cells:
-                        station_distance = distance(resource_pos, station)
-                        cost = min(
-                            max(
-                                distance(positions[i], resource_pos),
-                                distance_to_adjacent(positions[j], cells),
-                            )
-                            + station_distance
-                            for i in free_agents
-                            for j in free_agents
-                            if i != j
-                        )
-                    else:
-                        cost = max_route_cost
-                else:
-                    cells = adjacent_cells(resource_pos)
-                    owner_distance = distance(positions[owner_id], resource_pos)
-                    supporter_id = supporters[resource_id]
-                    if valid_supporters.get(resource_id, False):
-                        supporter_distance = distance_to_adjacent(
-                            positions[supporter_id], cells
-                        )
-                    else:
-                        replacement_candidates = [
-                            i for i in free_agents if i != owner_id
-                        ]
-                        supporter_distance = (
-                            min(
-                                distance_to_adjacent(positions[i], cells)
-                                for i in replacement_candidates
-                            )
-                            if replacement_candidates
-                            else float(unreachable)
-                        )
-                    cost = (
-                        max(owner_distance, supporter_distance)
-                        + distance(resource_pos, station)
-                    )
-            else:
-                # Unknown status values cannot introduce NaN or infinity.
-                cost = max_route_cost
-
-            resource_costs.append(min(max(float(cost), 0.0), max_route_cost))
-
-        # Keep the normalization fixed for the full episode and all statuses.
-        return torch.tensor(
-            -sum(resource_costs) / self.num_resources,
-            dtype=torch.float32,
-            device=self.device,
-        )
-
     def _progress_potential(self) -> torch.Tensor:
+        """Return the project's single supported PBRS potential: current."""
         if self._mission_completed or self._step_count >= self.max_steps:
             return torch.zeros((), dtype=torch.float32, device=self.device)
-        if self.progress_potential_mode == "task_aware":
-            return self._task_aware_potential()
         return self._navigation_potential()
 
     # ---------------------------------------------------------
@@ -1657,7 +1448,6 @@ class WarehouseEnv(EnvBase):
             "reservation_timeout": self.reservation_timeout,
             "progress_reward_scale": self.progress_reward_scale,
             "progress_shaping_gamma": self.progress_shaping_gamma,
-            "progress_potential_mode": self.progress_potential_mode,
             "step_count": self._step_count,
             "mission_completed": self._mission_completed,
             "rng_state": self.rng.get_state().clone(),
@@ -1683,14 +1473,10 @@ class WarehouseEnv(EnvBase):
             "reservation_timeout": self.reservation_timeout,
             "progress_reward_scale": self.progress_reward_scale,
             "progress_shaping_gamma": self.progress_shaping_gamma,
-            "progress_potential_mode": self.progress_potential_mode,
         }
 
         for key, expected_value in expected_config.items():
-            saved_value = state.get(
-                key,
-                "current" if key == "progress_potential_mode" else None,
-            )
+            saved_value = state.get(key)
             if key == "horizon_is_terminal":
                 # Do not silently resume an optimizer/environment snapshot
                 # produced under the former bootstrapped time-limit semantics.

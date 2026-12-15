@@ -100,13 +100,6 @@ def parse_args() -> argparse.Namespace:
         help="Override the potential-based shaping discount.",
     )
     parser.add_argument(
-        "--progress-potential-mode",
-        choices=("current", "task_aware"),
-        default=None,
-        help="Override the PBRS potential stored in the checkpoint configuration.",
-    )
-
-    parser.add_argument(
         "--stochastic",
         action="store_true",
         help="Sample actions stochastically instead of using argmax.",
@@ -1186,11 +1179,6 @@ def main() -> None:
         if args.progress_reward_scale is not None
         else saved_config.get("progress_reward_scale", 0.0)
     )
-    progress_potential_mode = (
-        args.progress_potential_mode
-        if args.progress_potential_mode is not None
-        else saved_config.get("progress_potential_mode", "current")
-    )
     progress_shaping_gamma = (
         args.gamma
         if args.gamma is not None
@@ -1201,7 +1189,6 @@ def main() -> None:
         "Evaluation configuration | "
         f"Reward shaping: {progress_reward_scale} | "
         f"Shaping gamma: {progress_shaping_gamma} | "
-        f"Potential: {progress_potential_mode}"
     )
 
     env = WarehouseEnv(
@@ -1211,7 +1198,6 @@ def main() -> None:
         reservation_timeout=args.reservation_timeout,
         progress_reward_scale=progress_reward_scale,
         progress_shaping_gamma=progress_shaping_gamma,
-        progress_potential_mode=progress_potential_mode,
         device=device,
     )
 
