@@ -206,6 +206,7 @@ def collect_rollout(
         terminated_t = next_td.get("terminated").detach().clone()
         truncated_t = next_td.get("truncated").detach().clone()
 
+        # here we save the informations of a single environment transition
         record = TensorDict(
             {
                 "observation": current_td.get("observation").detach().clone(),
@@ -237,7 +238,7 @@ def collect_rollout(
                 {
                     "return": episode_return,
                     "length": float(episode_length),
-                    # A horizon terminal ends the task without completing it.
+                    # A horizon terminal ends the task without completing it
                     "completed": 1.0 if env._mission_completed else 0.0,
                 }
             )

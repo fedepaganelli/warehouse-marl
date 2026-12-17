@@ -7,36 +7,8 @@ from torchrl.envs import EnvBase
 
 
 class WarehouseEnv(EnvBase):
-    """
-    Cooperative multi-agent warehouse environment.
 
-    Agents:
-        4 homogeneous robots.
-
-    Actions:
-        0: NOOP
-        1: UP
-        2: DOWN
-        3: LEFT
-        4: RIGHT
-        5: INTERACT
-
-    Resource types:
-        0: STANDARD
-        1: HEAVY
-
-    Resource states:
-        0: AVAILABLE
-        1: RESERVED
-        2: CARRIED
-        3: DELIVERED
-
-    Collaboration states (for HEAVY resources):
-        0: NONE
-        1: WAITING_SUPPORTER
-        2: SUPPORTER_READY
-    """
-
+    #actions
     NOOP = 0
     UP = 1
     DOWN = 2
@@ -44,18 +16,22 @@ class WarehouseEnv(EnvBase):
     RIGHT = 4
     INTERACT = 5
 
+    #resource types
     STANDARD = 0
     HEAVY = 1
 
+    #resource states
     AVAILABLE = 0
     RESERVED = 1
     CARRIED = 2
     DELIVERED = 3
 
+    #collaboration states
     COLLAB_NONE = 0
     COLLAB_WAITING_SUPPORTER = 1
     COLLAB_SUPPORTER_READY = 2
 
+    #agent role
     ROLE_FREE = 0
     ROLE_OWNER = 1
     ROLE_SUPPORTER = 2
@@ -80,15 +56,14 @@ class WarehouseEnv(EnvBase):
         self,
         grid_size: int = 15,
         num_agents: int = 4,
-        max_steps: int = 200,
+        max_steps: int = 300,
         reservation_timeout: int = 25,
-        progress_reward_scale: float = 0.0,
+        progress_reward_scale: float = 0.2,
         progress_shaping_gamma: float = 0.99,
         device: str | torch.device = "cpu",
     ):
 
-        # The current warehouse layout is defined for a fixed 15x15 grid
-        # and exactly four homogeneous robots.
+        # The current warehouse layout is defined for a fixed 15x15 grid and exactly four homogeneous robots.
         if grid_size != 15:
             raise ValueError(
                 f"grid_size must be 15 for the current warehouse layout, "
@@ -140,6 +115,7 @@ class WarehouseEnv(EnvBase):
         self._step_count = 0
         self._mission_completed = False
 
+        #RNG is one of the most important things in RL
         self.rng = torch.Generator(device=device)
         self.rng.manual_seed(0)
 
@@ -149,17 +125,17 @@ class WarehouseEnv(EnvBase):
             device=device,
         )
 
-        # Static warehouse layout.
+        # Static warehouse layout
         self._obstacle_map = self._build_obstacle_map()
 
-        # Fixed delivery station: [x, y].
+        # Fixed delivery station in (7,7), so at the center of the map
         self._delivery_station = torch.tensor(
             [7, 7],
             dtype=torch.int64,
             device=device,
         )
 
-        # Resource positions: [x, y].
+        # fixed resource positions 
         self._resource_positions = torch.tensor(
             [
                 [1, 1],
@@ -173,28 +149,26 @@ class WarehouseEnv(EnvBase):
 
         self.num_resources = len(self._resource_positions)
 
-        # 0 = standard, 1 = heavy.
+        # 0 = standard and 1 = heavy
         self._resource_types = torch.tensor(
             [0, 0, 1, 1],
             dtype=torch.int64,
             device=device,
         )
 
-        # Shortest-path distances are only needed by progress shaping.
-        self._path_distances = None
-
+        # Shortest-path distances are only needed by progress shaping
         if self.progress_reward_scale > 0.0:
             self._path_distances = self._build_path_distances()
 
-        # Dynamic resource state:
-        # 0 = AVAILABLE, 1 = RESERVED, 2 = CARRIED, 3 = DELIVERED.
+        # dynamic resource state:
+        # 0 = AVAILABLE, 1 = RESERVED, 2 = CARRIED, 3 = DELIVERED
         self._resource_status = torch.zeros(
             self.num_resources,
             dtype=torch.int64,
             device=device,
         )
 
-        # -1 means no carrier.
+        # -1 means that resources don't have a carrier
         self._resource_carrier = torch.full(
             (self.num_resources,),
             -1,
@@ -202,7 +176,7 @@ class WarehouseEnv(EnvBase):
             device=device,
         )
 
-        # Responsible / lead robot ID (-1 if unreserved).
+        # reservation responsible robot ID (-1 if unreserved)
         self._resource_owner = torch.full(
             (self.num_resources,),
             -1,
@@ -210,35 +184,34 @@ class WarehouseEnv(EnvBase):
             device=device,
         )
 
-        # Support robot ID for HEAVY resources (-1 if none).
+        # support robot ID for HEAVY resources (-1 if none)
         self._resource_supporter = torch.full(
             (self.num_resources,),
             -1,
             dtype=torch.int64,
             device=device,
         )
-        # Remembers that an invalid supporter was cleared so a later valid
-        # assignment can be counted as a replacement in the same episode.
+
+        # tracking of supporter replacement
         self._supporter_replacement_pending = torch.zeros(
             (self.num_resources,), dtype=torch.bool, device=device
         )
 
-        # Explicit collaboration state per resource.
+        # collaboration state per resource
         self._collab_status = torch.zeros(
             (self.num_resources,),
             dtype=torch.int64,
             device=device,
         )
 
-        # Steps elapsed since the reservation was created.
-        # The timer is not reset by subsequent interactions.
+        # how many steps have been completed since reservation
         self._reservation_age = torch.zeros(
             (self.num_resources,),
             dtype=torch.int64,
             device=device,
         )
 
-        # -1 means robot carries nothing.
+        # -1 means robot carries nothing
         self._carrying = torch.full(
             (num_agents,),
             -1,
@@ -246,49 +219,51 @@ class WarehouseEnv(EnvBase):
             device=device,
         )
 
-        # Action mapping: [dx, dy].
-        # INTERACT does not move the robot.
+        # Action mapping: [dx, dy]
         self._action_deltas = torch.tensor(
             [
-                [0, 0],
-                [0, -1],
-                [0, 1],
-                [-1, 0],
-                [1, 0],
-                [0, 0],
+                [0, 0],     #NOOP
+                [0, -1],    #UP
+                [0, 1],     #DOWN
+                [-1, 0],    #LEFT
+                [1, 0],     #RIGHT
+                [0, 0],     #INTERACT
             ],
             dtype=torch.int64,
             device=device,
         )
-
-        # Local observation:
-        # position (2)
-        # 6 local 7x7 maps (6 * 7 * 7 = 294):
-        #   0: obstacles
-        #   1: available standard resources
-        #   2: available heavy resources
-        #   3: reserved resources (standard or heavy)
-        #   4: delivery station
-        #   5: other robots
-        # carrying one-hot (3)
-        # remaining time (1)
+        '''
+            Local observation:
+            position (2)
+            6 local 7x7 maps (6 * 7 * 7 = 294):
+              0: obstacles
+              1: available standard resources
+              2: available heavy resources
+              3: reserved resources (standard or heavy)
+              4: delivery station
+              5: other robots
+            carrying one-hot (3)
+            remaining time (1)
+        '''
         self.role_feature_start = 2 + 6 * 49 + 3 + 1
         self.local_obs_dim = self.role_feature_start + 4
 
-        # Centralized state for the Critic:
-        # robot positions: num_agents * 2
-        # robot carrying IDs: num_agents
-        # resource positions: num_resources * 2
-        # resource types: num_resources
-        # resource statuses: num_resources
-        # resource carriers (normalized): num_resources
-        # resource owners (normalized): num_resources
-        # resource supporters (normalized): num_resources
-        # collab statuses: num_resources
-        # reservation ages (normalized): num_resources
-        # obstacle map: grid_size * grid_size
-        # delivery station: 2
-        # remaining/elapsed time: 1
+        ''''
+            Centralized state for the Critic:
+            robot positions: num_agents * 2
+            robot carrying IDs: num_agents
+            resource positions: num_resources * 2
+            resource types: num_resources
+            resource statuses: num_resources
+            resource carriers (normalized): num_resources
+            resource owners (normalized): num_resources
+            resource supporters (normalized): num_resources
+            collab statuses: num_resources
+            reservation ages (normalized): num_resources
+            obstacle map: grid_size * grid_size
+            delivery station: 2
+            remaining/elapsed time: 1
+        '''
         self.global_state_dim = (
             num_agents * 2
             + num_agents
@@ -299,7 +274,7 @@ class WarehouseEnv(EnvBase):
             + 1
         )
 
-        self.observation_spec = Composite(
+        self.observation_spec = Composite(  #Composite links every key to a specification
             observation=Unbounded(
                 shape=(num_agents, self.local_obs_dim),
                 dtype=torch.float32,
@@ -399,7 +374,7 @@ class WarehouseEnv(EnvBase):
             device=device,
         )
 
-        self.reward_spec = Unbounded(
+        self.reward_spec = Unbounded(   #remember that we have a team reward (credit assignment problem)
             shape=(num_agents, 1),
             dtype=torch.float32,
             device=device,
@@ -425,9 +400,7 @@ class WarehouseEnv(EnvBase):
             device=device,
         )
 
-    # ---------------------------------------------------------
     # MAP GENERATION
-    # ---------------------------------------------------------
 
     def _build_obstacle_map(self):
         obstacle_map = torch.zeros(
@@ -457,7 +430,7 @@ class WarehouseEnv(EnvBase):
         obstacles = self._obstacle_map.cpu().tolist()
         distances = torch.full(
             (size, size, size, size),
-            fill_value=size * size,
+            fill_value=size * size, #225 means that a cell has not yet been reached
             dtype=torch.float32,
         )
         moves = ((0, -1), (0, 1), (-1, 0), (1, 0))
@@ -467,11 +440,11 @@ class WarehouseEnv(EnvBase):
                 if obstacles[start_y][start_x]:
                     continue
 
-                distances[start_y, start_x, start_y, start_x] = 0.0
-                queue = deque([(start_x, start_y)])
+                distances[start_y, start_x, start_y, start_x] = 0.0 #starting point 
+                queue = deque([(start_x, start_y)]) #FIFO queue
                 while queue:
                     x, y = queue.popleft()
-                    distance = distances[start_y, start_x, y, x].item()
+                    distance = distances[start_y, start_x, y, x].item() #it converts a single value tensor into a Python scalar
                     for dx, dy in moves:
                         nx, ny = x + dx, y + dy
                         if (
@@ -510,6 +483,7 @@ class WarehouseEnv(EnvBase):
             x, y = self._positions[agent_id].tolist()
             carried_id = int(self._carrying[agent_id].item())
 
+            #3 different situations
             if carried_id >= 0:
                 remaining_distances.append(
                     self._path_distances[station_y, station_x, y, x]
@@ -530,22 +504,17 @@ class WarehouseEnv(EnvBase):
                     candidates.append(approach_distance + station_distance[index])
                 remaining_distances.append(torch.stack(candidates).min())
 
-        # Mean keeps the shaping magnitude stable as the number of agents changes.
-        potential = -torch.stack(remaining_distances).mean()
+        potential = -torch.stack(remaining_distances).mean()    # - sign because we want high potential for agents near to reasources
         return potential
 
     def _progress_potential(self) -> torch.Tensor:
-        """Return the project's single supported PBRS potential: current."""
         if self._mission_completed or self._step_count >= self.max_steps:
-            return torch.zeros((), dtype=torch.float32, device=self.device)
+            return torch.zeros((), dtype=torch.float32, device=self.device) #at the end of the episode the terminal potential is 0
         return self._navigation_potential()
 
-    # ---------------------------------------------------------
     # RESERVATION HELPERS
-    # ---------------------------------------------------------
 
     def _clear_reservation(self, resource_id: int):
-        """Clear all reservation-related fields for a resource."""
         self._resource_owner[resource_id] = -1
         self._resource_supporter[resource_id] = -1
         self._collab_status[resource_id] = self.COLLAB_NONE
@@ -604,7 +573,7 @@ class WarehouseEnv(EnvBase):
         )
 
     def _adjacent_cells(self, resource_id: int) -> list[list[int]]:
-        """Return valid orthogonal cells around a resource, in stable order."""
+        """Return valid orthogonal cells around a resource, in stable order"""
         rx, ry = self._resource_positions[resource_id].tolist()
         candidates = ([rx, ry - 1], [rx, ry + 1], [rx - 1, ry], [rx + 1, ry])
         return [list(cell) for cell in candidates if self._is_valid_cell(cell)]
@@ -618,7 +587,7 @@ class WarehouseEnv(EnvBase):
         )
 
     def _priority_key(self, agent_id: int) -> int:
-        """Step-rotating deterministic priority without a permanent ID bias."""
+        """Step-rotating deterministic priority without a permanent ID bias"""
         return (int(agent_id) - (self._step_count % self.num_agents)) % self.num_agents
 
     def _agent_roles(self) -> torch.Tensor:
@@ -668,9 +637,7 @@ class WarehouseEnv(EnvBase):
                 self._reservation_age[resource_id] = age
         return expired
 
-    # ---------------------------------------------------------
     # OBSERVATIONS AND GLOBAL STATE
-    # ---------------------------------------------------------
 
     def _normalize_positions(self, positions):
         return 2.0 * positions.float() / (self.grid_size - 1) - 1.0
@@ -682,14 +649,15 @@ class WarehouseEnv(EnvBase):
         normalized_positions = self._normalize_positions(
             self._positions
         )
-
-        # Local maps:
-        # 0: obstacles
-        # 1: available standard resources
-        # 2: available heavy resources
-        # 3: reserved resources
-        # 4: delivery station
-        # 5: other robots
+        '''
+            Local maps:
+            0: obstacles
+            1: available standard resources
+            2: available heavy resources
+            3: reserved resources
+            4: delivery station
+            5: other robots
+        '''
         local_maps = torch.zeros(
             (self.num_agents, 6, 7, 7),
             dtype=torch.float32,
@@ -702,13 +670,13 @@ class WarehouseEnv(EnvBase):
 
             for dy in range(-3, 4):
                 for dx in range(-3, 4):
-                    nx = x + dx
+                    nx = x + dx #absolute coordinates
                     ny = y + dy
 
-                    ly = dy + 3
+                    ly = dy + 3 #cell coordinates
                     lx = dx + 3
 
-                    # Out-of-bounds cells are treated as obstacles.
+                    # Out-of-bounds cells are treated as obstacles
                     if not (
                         0 <= nx < self.grid_size
                         and 0 <= ny < self.grid_size
@@ -719,7 +687,7 @@ class WarehouseEnv(EnvBase):
                     if self._obstacle_map[ny, nx]:
                         local_maps[i, 0, ly, lx] = 1.0
 
-                    # Resources (available or reserved).
+                    # Resources (available or reserved)
                     for r in range(self.num_resources):
                         status = int(self._resource_status[r].item())
                         rx = int(self._resource_positions[r, 0].item())
@@ -739,14 +707,14 @@ class WarehouseEnv(EnvBase):
                             elif status == self.RESERVED:
                                 local_maps[i, 3, ly, lx] = 1.0
 
-                    # Delivery station.
+                    # Delivery station
                     if (
                         nx == int(self._delivery_station[0].item())
                         and ny == int(self._delivery_station[1].item())
                     ):
                         local_maps[i, 4, ly, lx] = 1.0
 
-                    # Other robots.
+                    # Other robots
                     for j in range(self.num_agents):
                         if i == j:
                             continue
@@ -757,8 +725,9 @@ class WarehouseEnv(EnvBase):
                         ):
                             local_maps[i, 5, ly, lx] = 1.0
 
-        # Carrying status:
-        # [no package, standard, heavy]
+        ''' Carrying status:
+            [no package, standard, heavy]
+        '''
         carrying_one_hot = torch.zeros(
             (self.num_agents, 3),
             dtype=torch.float32,
@@ -785,14 +754,15 @@ class WarehouseEnv(EnvBase):
 
         observation_parts = [
             normalized_positions,
-            local_maps.flatten(start_dim=1),
+            local_maps.flatten(start_dim=1),    #flatten for the MLP (not CCN architecture here)
             carrying_one_hot,
             remaining_time,
             self._agent_roles(),
         ]
         observation = torch.cat(observation_parts, dim=-1)
 
-        # Centralized state for the Critic.
+
+        # Centralized state for the Critic
         normalized_resources = self._normalize_positions(
             self._resource_positions
         )
@@ -911,8 +881,7 @@ class WarehouseEnv(EnvBase):
 
             masks[agent_id, self.INTERACT] = can_interact
 
-        # Defensive invariant: NOOP must always be legal.
-        masks[:, self.NOOP] = True
+        masks[:, self.NOOP] = True  #forcing NOOP to True for all the robots
         return masks
 
     def _get_state_fields(self):
@@ -936,9 +905,7 @@ class WarehouseEnv(EnvBase):
             "movement_static_blocked": torch.zeros(self.num_agents, dtype=torch.bool, device=self.device),
         }
 
-    # ---------------------------------------------------------
     # RESET
-    # ---------------------------------------------------------
 
     def _reset(self, tensordict=None):
         self._step_count = 0
@@ -953,7 +920,7 @@ class WarehouseEnv(EnvBase):
         self._reservation_age.zero_()
         self._carrying.fill_(-1)
 
-        # Robots cannot spawn on obstacles, resources or station.
+        # Robots cannot spawn on obstacles, resources or station; here we build the "free map"
         free_map = ~self._obstacle_map
 
         for position in self._resource_positions:
@@ -974,9 +941,10 @@ class WarehouseEnv(EnvBase):
             generator=self.rng,
         )[: self.num_agents]
 
+        #here we select the 4 random cells
         selected_cells = free_cells[indices]
 
-        # Convert [y, x] into [x, y].
+        # Convert [y, x] into [x, y]
         self._positions = selected_cells[:, [1, 0]]
 
         observation, global_state = self._get_observations()
@@ -985,8 +953,8 @@ class WarehouseEnv(EnvBase):
             {
                 "observation": observation,
                 "global_state": global_state,
-                **self._get_state_fields(),
-                "done": torch.zeros(
+                **self._get_state_fields(), #python dictionary unpacking 
+                "done": torch.zeros(    
                     (1,), dtype=torch.bool, device=self.device
                 ),
                 "terminated": torch.zeros(
@@ -1000,9 +968,7 @@ class WarehouseEnv(EnvBase):
             device=self.device,
         )
 
-    # ---------------------------------------------------------
     # MOVEMENT AND COLLISION RESOLUTION
-    # ---------------------------------------------------------
 
     def _resolve_movements(self, actions):
         """Resolve simultaneous moves through destination and occupancy dependencies.
@@ -1029,7 +995,7 @@ class WarehouseEnv(EnvBase):
             static_blocked[i] = moving and not geometry_valid
             valid[i] = moving and geometry_valid
 
-        # Select one contender for each target cell. Other contenders stay put.
+        # Select one contender for each target cell. Other contenders stay 
         by_destination: dict[tuple[int, int], list[int]] = {}
         for i, destination in enumerate(desired):
             if valid[i]:
@@ -1091,19 +1057,17 @@ class WarehouseEnv(EnvBase):
             [status[i] == 2 for i in range(self.num_agents)],
             dtype=torch.bool, device=self.device,
         )
-        blocked = torch.tensor(
+        blocked = torch.tensor( # movements not executed cause conflicts
             [
                 action_ids[i] in (self.UP, self.DOWN, self.LEFT, self.RIGHT)
                 and not bool(moved[i].item())
                 for i in range(self.num_agents)
             ], dtype=torch.bool, device=self.device,
         )
-        static = torch.tensor(static_blocked, dtype=torch.bool, device=self.device)
+        static = torch.tensor(static_blocked, dtype=torch.bool, device=self.device) # movements not exectued cause static conflicts 
         return blocked, static
 
-    # ---------------------------------------------------------
     # RESOURCE INTERACTIONS
-    # ---------------------------------------------------------
 
     def _resolve_interactions(self, actions):
         """Resolve pickups, deliveries, and reservations after movement."""
@@ -1132,7 +1096,7 @@ class WarehouseEnv(EnvBase):
             return True
 
         def complete_heavy(rid: int, owner: int, supporter: int, immediate: bool):
-            nonlocal reward
+            nonlocal reward #reward can be seen outside this function
             self._resource_status[rid] = self.CARRIED
             self._resource_carrier[rid] = owner
             self._carrying[owner] = rid
@@ -1147,7 +1111,7 @@ class WarehouseEnv(EnvBase):
             productive[owner] = productive[supporter] = True
             reward += 2.0
 
-        # Deliveries resolve first. Released carriers become eligible next step.
+        # Deliveries resolve first. Released carriers become eligible next step
         for aid in priority(range(self.num_agents)):
             rid = carrying[aid]
             if rid < 0 or action_ids[aid] != self.INTERACT or positions[aid] != station:
@@ -1317,16 +1281,16 @@ class WarehouseEnv(EnvBase):
         if self.progress_reward_scale > 0.0:
             potential_before = self._progress_potential()
 
-        # All movements are resolved from the same timestep.
+        # All movements are resolved from the same timestep
         movement_blocked, movement_static_blocked = self._resolve_movements(actions)
 
-        # Interactions are evaluated after movement resolution.
+        # Interactions are evaluated after movement resolution
         interaction_reward, event_counts, productive_interactors = (
             self._resolve_interactions(actions)
         )
         completion_reward = 0.0
 
-        # Advance reservation ages and release expired reservations.
+        # Advance reservation ages and release expired reservations
         event_counts["reservations_expired"] = self._update_reservations_timeout()
 
         self._step_count += 1
@@ -1340,20 +1304,22 @@ class WarehouseEnv(EnvBase):
             completion_reward = 10.0
             self._mission_completed = True
 
-        # The configured horizon is part of the task definition, rather than
-        # an external interruption. Reaching it is therefore a terminal state.
+        ''' The configured horizon is part of the task definition, rather than
+            an external interruption. Reaching it is therefore a terminal state
+        '''
         horizon_reached = self._step_count >= self.max_steps
         terminated = mission_complete or horizon_reached
         truncated = False
 
         progress_reward = 0.0
         if potential_before is not None:
-            # Mission completion and the finite task horizon both have zero
-            # terminal potential; nonterminal transitions use the selected
-            # state potential.
+            ''' Mission completion and the finite task horizon both have zero
+                terminal potential; nonterminal transitions use the selected
+                state potential
+            '''
             potential_after = (
                 torch.zeros((), dtype=torch.float32, device=self.device)
-                if terminated or truncated
+                if terminated or truncated  # terminal potential = 0 if the episode ends
                 else self._progress_potential()
             )
             progress_reward = self.progress_reward_scale * (
@@ -1361,7 +1327,7 @@ class WarehouseEnv(EnvBase):
             )
             progress_reward = float(progress_reward.item())
 
-        # Shared team reward.
+        # Shared team reward
         team_reward = -0.01 + interaction_reward + completion_reward + progress_reward
         event_count_tensor = torch.tensor(
             [event_counts[name] for name in self.EVENT_NAMES],
@@ -1419,7 +1385,7 @@ class WarehouseEnv(EnvBase):
     
     def state_dict(self) -> dict:
         """
-        Return a complete snapshot of the environment state.
+        Return a complete snapshot of the environment state
 
         The snapshot includes dynamic state, configuration and the
         environment-specific random generator state.
@@ -1528,9 +1494,7 @@ class WarehouseEnv(EnvBase):
 
         self.rng.set_state(state["rng_state"].cpu())
 
-    # ---------------------------------------------------------
     # RANDOM SEED
-    # ---------------------------------------------------------
 
     def _set_seed(self, seed: int | None) -> int:
         if seed is None:

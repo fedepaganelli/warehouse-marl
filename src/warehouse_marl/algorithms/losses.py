@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import torch
@@ -165,7 +164,7 @@ def compute_mappo_losses(
     returns: torch.Tensor,
     clip_eps: float = 0.2,
     value_coef: float = 0.5,
-    entropy_coef: float = 0.01,
+    entropy_coef: float = 0.05,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, float]]:
     """
     Compute MAPPO actor loss, centralized critic loss,
@@ -223,7 +222,7 @@ def compute_mappo_losses(
     if value_coef < 0.0 or entropy_coef < 0.0:
         raise ValueError("Loss coefficients must be non-negative")
 
-    # Actor: shared team advantage applied to each agent.
+    # Actor: shared team advantage applied to each agent
     adv = advantages.to(
         device=new_log_probs.device,
         dtype=torch.float32,
@@ -236,6 +235,7 @@ def compute_mappo_losses(
         dtype=torch.float32,
     )
 
+    # probability ratio computation
     log_ratio = new_log_probs - old_log_probs
     ratio = torch.exp(torch.clamp(log_ratio, min=-20.0, max=20.0))
 
@@ -255,7 +255,7 @@ def compute_mappo_losses(
         surrogate_2,
     ).mean()
 
-    # Critic: one centralized value prediction per environment state.
+    # Critic: one centralized value prediction per environment state
     values = predicted_values.reshape(batch_size).to(
         device=new_log_probs.device,
         dtype=torch.float32,
@@ -282,6 +282,7 @@ def compute_mappo_losses(
             (ratio - 1.0) - log_ratio
         ).mean().item()
 
+        #how much the clipping resultes useful
         clip_fraction = (
             (torch.abs(ratio - 1.0) > clip_eps)
             .to(torch.float32)

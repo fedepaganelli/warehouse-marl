@@ -19,7 +19,7 @@ class CentralizedCritic(nn.Module):
     def __init__(
         self,
         state_dim: int,
-        hidden_dims: tuple[int, ...] = (128, 128),
+        hidden_dims: tuple[int, ...] = (256, 256),
         activation: type[nn.Module] = nn.Tanh,
     ) -> None:
         super().__init__()

@@ -33,7 +33,7 @@ class MAPPO:
         gae_lambda: float = 0.95,
         clip_eps: float = 0.2,
         value_coef: float = 0.5,
-        entropy_coef: float = 0.01,
+        entropy_coef: float = 0.05,
         ppo_epochs: int = 4,
         mini_batch_size: int = 64,
         max_grad_norm: float = 0.5,
@@ -114,12 +114,13 @@ class MAPPO:
         terminated = rollout.get("terminated").squeeze(-1).to(torch.bool)
         truncated = rollout.get("truncated").squeeze(-1).to(torch.bool)
 
-        # Estimate V(s_t) for every state in the rollout.
+        # Estimate V(s_t) for every state in the rollout
         critic_out = self.critic(rollout.clone())
         values = critic_out.get("state_value").squeeze(-1)
 
-        # Estimate V(s_{t+1}) using the actual successor state
-        # stored before a possible environment reset.
+        '''Estimate V(s_{t+1}) using the actual successor state
+            stored before a possible environment reset
+        '''
         next_td = TensorDict(
             {
                 "global_state": rollout.get("next_global_state"),
@@ -175,8 +176,9 @@ class MAPPO:
         if self.normalize_advantages:
             advantages = normalize_advantages(advantages)
 
-        # Store normalized advantages so every mini-batch and PPO epoch
-        # uses exactly the same targets.
+        '''Store normalized advantages so every mini-batch and PPO epoch
+            uses exactly the same targets (same mean and variance)
+        '''
         rollout.set("advantage", advantages)
 
         accumulated: dict[str, float] = {}
@@ -210,14 +212,14 @@ class MAPPO:
                 returns = batch.get("return").to(torch.float32)
 
                 # Decentralized actor: each agent receives only
-                # its own local observation.
+                # its own local observation
                 new_log_probs, entropy = self.actor.evaluate_actions(
                     observations,
                     actions,
                     action_masks,
                 )
 
-                # Centralized critic: receives the global state.
+                # Centralized critic: receives the global state
                 predicted_values = (
                     self.critic(batch.clone())
                     .get("state_value")

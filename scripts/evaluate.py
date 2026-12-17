@@ -84,9 +84,9 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--grid-size", type=int, default=15)
     parser.add_argument("--num-agents", type=int, default=4)
-    parser.add_argument("--max-steps", type=int, default=200)
+    parser.add_argument("--max-steps", type=int, default=300)
     parser.add_argument("--reservation-timeout", type=int, default=25)
-    parser.add_argument("--hidden-dim", type=int, default=128)
+    parser.add_argument("--hidden-dim", type=int, default=256)
     parser.add_argument(
         "--progress-reward-scale",
         type=float,

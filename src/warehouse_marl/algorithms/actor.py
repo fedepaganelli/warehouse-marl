@@ -25,7 +25,7 @@ class SharedActor(nn.Module):
         self,
         obs_dim: int,
         num_actions: int = 6,
-        hidden_dims: tuple[int, ...] = (128, 128),
+        hidden_dims: tuple[int, ...] = (256, 256),
         activation: type[nn.Module] = nn.Tanh,
     ) -> None:
         super().__init__()
